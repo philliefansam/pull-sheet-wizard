@@ -78,6 +78,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 // App Entry Point
 async function initApp() {
+  // Clean up legacy cached path prefix to prevent cross-job folder path merging
+  try { localStorage.removeItem('ps_wizard_recent_root'); } catch (_) {}
+
   // Set default date to today in local time
   state.metadata.dateProcessed = getLocalDateString();
   const metaDate = document.getElementById('meta-date-processed');
@@ -502,8 +505,10 @@ function setupEventListeners() {
 // Reset all project fields, state, and session cache to start a new project
 function handleResetProject() {
   if (confirm('Are you sure you want to reset all fields and clear cached project data to start a new project?')) {
-    // 1. Clear session cache from localStorage
+    // 1. Clear session cache from sessionStorage/localStorage
+    sessionStorage.removeItem('ps_wizard_session_cache');
     localStorage.removeItem('pull_sheet_wizard_session');
+    localStorage.removeItem('ps_wizard_recent_root');
 
     // 2. Reset global state object
     const savedOperator = state.metadata ? state.metadata.operatorName : '';
@@ -690,50 +695,6 @@ function updateFolderListSummary() {
   }
 }
 
-// Helper to retrieve the parent directory prefix from other inputs or localStorage
-function getParentPathPrefix(folderName = '', machineHint = '') {
-  let prefix = '';
-  const existingInputs = document.querySelectorAll('#paths-list-container .pasted-path-field');
-  for (const inp of existingInputs) {
-    const val = inp.value.trim();
-    if (val.includes('\\')) {
-      const lastSlash = val.lastIndexOf('\\');
-      if (lastSlash > 0) {
-        prefix = val.substring(0, lastSlash);
-        break;
-      }
-    } else if (val.includes('/')) {
-      const lastSlash = val.lastIndexOf('/');
-      if (lastSlash > 0) {
-        prefix = val.substring(0, lastSlash);
-        break;
-      }
-    }
-  }
-
-  if (!prefix) {
-    try {
-      prefix = localStorage.getItem('ps_wizard_recent_root') || '';
-    } catch (_) {}
-  }
-
-  if (prefix) {
-    if (machineHint === 'Beam Saw' && /homag/i.test(prefix)) {
-      prefix = prefix.replace(/Homag\s*CNC/i, 'Holzher Cut 6120 (BEAM SAW)').replace(/Homag/i, 'Holzher Cut 6120 (BEAM SAW)');
-    } else if (machineHint === 'Homag CNC' && /beam\s*saw|cut\s*6120/i.test(prefix)) {
-      prefix = prefix.replace(/Holzher Cut 6120 \(BEAM SAW\)/i, 'Homag CNC')
-                     .replace(/Holzher Cut 6120/i, 'Homag CNC')
-                     .replace(/Beam\s*Saw/i, 'Homag CNC')
-                     .replace(/beamsaw/i, 'Homag CNC');
-    }
-  }
-
-  return prefix ? prefix.replace(/[\\/]$/, '') : '';
-}
-if (typeof window !== 'undefined') {
-  window.getParentPathPrefix = getParentPathPrefix;
-}
-
 // Generate machine badge HTML
 function getMachineBadgeHtml(machineHint) {
   if (machineHint === 'Homag CNC' || machineHint === 'Homag') {
@@ -772,10 +733,9 @@ function addLocalFolderRow(dirEntry) {
   const container = document.getElementById('paths-list-container');
   if (!container) return;
 
-  // Determine full path to display
+  // Use the selected directory's own name unless an explicit full path was provided
   if (!dirEntry.fullPath) {
-    const parentPrefix = getParentPathPrefix(dirEntry.name, dirEntry.machineHint);
-    dirEntry.fullPath = parentPrefix ? `${parentPrefix}\\${dirEntry.name}` : dirEntry.name;
+    dirEntry.fullPath = dirEntry.name;
   }
 
   // If there is only one empty row not yet linked to a directory, reuse it
@@ -816,12 +776,6 @@ function addLocalFolderRow(dirEntry) {
   inputEl.addEventListener('input', (e) => {
     const val = e.target.value.trim();
     dirEntry.fullPath = val;
-    if (val.includes('\\')) {
-      const lastSlash = val.lastIndexOf('\\');
-      if (lastSlash > 0) {
-        try { localStorage.setItem('ps_wizard_recent_root', val.substring(0, lastSlash)); } catch (_) {}
-      }
-    }
 
     // Auto-detect machine from edited path if keyword is present
     const lower = val.toLowerCase();
@@ -852,6 +806,7 @@ function addLocalFolderRow(dirEntry) {
       state.pastedPath = state.selectedDirectories[0].fullPath || state.selectedDirectories[0].name;
     } else {
       state.directoryHandle = null;
+      state.pastedPath = '';
       if (container.children.length === 0) {
         addBlankPathRow();
       }
@@ -889,14 +844,7 @@ function addBlankPathRow(val = '') {
 
   container.appendChild(row);
 
-  row.querySelector('.pasted-path-field').addEventListener('input', (e) => {
-    const v = e.target.value.trim();
-    if (v.includes('\\')) {
-      const lastSlash = v.lastIndexOf('\\');
-      if (lastSlash > 0) {
-        try { localStorage.setItem('ps_wizard_recent_root', v.substring(0, lastSlash)); } catch (_) {}
-      }
-    }
+  row.querySelector('.pasted-path-field').addEventListener('input', () => {
     updateFolderListSummary();
     saveSessionCache();
   });
@@ -1202,8 +1150,7 @@ async function handleSelectFolder() {
     // Inspect folder to detect machine type (Homag CNC vs Beam Saw vs Holzher)
     const inspection = await detectDirectoryType(dirHandle);
 
-    const parentPrefix = getParentPathPrefix(dirHandle.name, inspection.detectedType);
-    const fullPath = parentPrefix ? `${parentPrefix}\\${dirHandle.name}` : dirHandle.name;
+    const fullPath = dirHandle.name;
 
     const dirEntry = {
       id: 'dir_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
