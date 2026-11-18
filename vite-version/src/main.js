@@ -29,6 +29,17 @@ if (typeof window !== 'undefined') {
 
 const SHOP_CLEARANCE = 2.0;
 
+// Escape dynamic text before inserting into HTML/SVG templates
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // Format OS username into professional engineer display name (e.g. "shanni" -> "Shanni")
 function formatUsernameAsEngineer(rawName) {
   if (!rawName) return '';
@@ -76,8 +87,76 @@ document.addEventListener('DOMContentLoaded', async () => {
   initApp();
 });
 
+// 3-State Theme Controller (System Auto / M3 Dark / Light)
+function initThemeController() {
+  const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  let themeMode = 'system';
+  try {
+    themeMode = localStorage.getItem('psw_theme_mode') || 'system';
+  } catch (_) {}
+
+  const svgIcons = {
+    system: '<circle cx="12" cy="12" r="9"></circle><path d="M12 3v18"></path><path d="M12 3a9 9 0 0 1 0 18" fill="currentColor" opacity="0.25"></path>',
+    dark: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" fill="currentColor"></path>',
+    light: '<circle cx="12" cy="12" r="4" fill="currentColor"></circle><line x1="12" y1="2" x2="12" y2="5"></line><line x1="12" y1="19" x2="12" y2="22"></line><line x1="4.93" y1="4.93" x2="7.05" y2="7.05"></line><line x1="16.95" y1="16.95" x2="19.07" y2="19.07"></line><line x1="2" y1="12" x2="5" y2="12"></line><line x1="19" y1="12" x2="22" y2="12"></line><line x1="4.93" y1="19.07" x2="7.05" y2="16.95"></line><line x1="16.95" y1="7.05" x2="19.07" y2="4.93"></line>'
+  };
+
+  const applyTheme = () => {
+    const systemIsDark = mq ? mq.matches : false;
+    const effective = themeMode === 'system' ? (systemIsDark ? 'dark' : 'light') : themeMode;
+    const root = document.documentElement;
+    if (effective === 'dark') {
+      root.classList.add('dark');
+      root.setAttribute('data-theme', 'dark');
+    } else {
+      root.classList.remove('dark');
+      root.setAttribute('data-theme', 'light');
+    }
+
+    const iconEl = document.getElementById('theme-toggle-icon');
+    const labelEl = document.getElementById('theme-toggle-label');
+    if (iconEl && labelEl) {
+      if (themeMode === 'system') {
+        iconEl.innerHTML = svgIcons.system;
+        iconEl.style.color = 'var(--neu-accent)';
+        labelEl.textContent = `Auto (${effective === 'dark' ? 'Dark' : 'Light'})`;
+      } else if (themeMode === 'dark') {
+        iconEl.innerHTML = svgIcons.dark;
+        iconEl.style.color = '#fbbf24';
+        labelEl.textContent = 'Dark';
+      } else {
+        iconEl.innerHTML = svgIcons.light;
+        iconEl.style.color = '#f59e0b';
+        labelEl.textContent = 'Light';
+      }
+    }
+
+    // Re-render Konva blueprint stage if Lay-Up Wizard modal is currently open
+    const layupModal = document.getElementById('layup-wizard-modal');
+    if (layupModal && !layupModal.classList.contains('hidden') && currentLayupState) {
+      renderLayupKonvaCanvas();
+    }
+  };
+
+  applyTheme();
+  if (mq && mq.addEventListener) {
+    mq.addEventListener('change', () => {
+      if (themeMode === 'system') applyTheme();
+    });
+  }
+
+  document.getElementById('btn-theme-toggle')?.addEventListener('click', () => {
+    themeMode = themeMode === 'system' ? 'dark' : themeMode === 'dark' ? 'light' : 'system';
+    try { localStorage.setItem('psw_theme_mode', themeMode); } catch (_) {}
+    applyTheme();
+  });
+}
+
 // App Entry Point
 async function initApp() {
+  // Initialize 3-state theme switcher
+  initThemeController();
+
   // Clean up legacy cached path prefix to prevent cross-job folder path merging
   try { localStorage.removeItem('ps_wizard_recent_root'); } catch (_) {}
 
@@ -100,16 +179,19 @@ async function initApp() {
   // Restore session cache if present
   restoreSessionCache();
   
-  // Check backend server connection once if running companion server
-  await checkServerConnection(true);
-  if (isServerConnected) {
-    setInterval(() => {
-      checkServerConnection(true);
-    }, 5000);
-  }
-  
-  // Load SQLite WASM (offline inlined WebAssembly)
-  await loadSqlWasm();
+  // Load SQLite WASM immediately without waiting on companion server timeout
+  const wasmPromise = loadSqlWasm();
+
+  // Check backend server connection in background if running companion server
+  checkServerConnection(true).then(() => {
+    if (isServerConnected) {
+      setInterval(() => {
+        checkServerConnection(true);
+      }, 5000);
+    }
+  });
+
+  await wasmPromise;
 }
 
 let isServerConnected = false;
@@ -255,8 +337,10 @@ function setupEventListeners() {
     document.querySelectorAll('.nav-menu .nav-item').forEach(item => {
       if (item.id === activeNavId) {
         item.classList.add('active');
+        item.setAttribute('aria-current', 'page');
       } else if (item.id !== 'nav-settings') {
         item.classList.remove('active');
+        item.removeAttribute('aria-current');
       }
     });
   }
@@ -280,8 +364,12 @@ function setupEventListeners() {
           }
         });
 
-        document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+        document.querySelectorAll('.nav-item').forEach(i => {
+          i.classList.remove('active');
+          i.removeAttribute('aria-current');
+        });
         item.classList.add('active');
+        item.setAttribute('aria-current', 'page');
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
@@ -310,8 +398,12 @@ function setupEventListeners() {
 
       if (targetEl && !targetEl.classList.contains('hidden')) {
         isProgrammaticScroll = true;
-        document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+        document.querySelectorAll('.nav-item').forEach(i => {
+          i.classList.remove('active');
+          i.removeAttribute('aria-current');
+        });
         item.classList.add('active');
+        item.setAttribute('aria-current', 'page');
 
         if (targetId === 'section-scan' || item.id === 'nav-dashboard') {
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -324,9 +416,15 @@ function setupEventListeners() {
         }, 1000);
       } else {
         // Target section is not yet available because no project is loaded
-        document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+        document.querySelectorAll('.nav-item').forEach(i => {
+          i.classList.remove('active');
+          i.removeAttribute('aria-current');
+        });
         const navDashboard = document.getElementById('nav-dashboard');
-        if (navDashboard) navDashboard.classList.add('active');
+        if (navDashboard) {
+          navDashboard.classList.add('active');
+          navDashboard.setAttribute('aria-current', 'page');
+        }
         window.scrollTo({ top: 0, behavior: 'smooth' });
         showToast('Scan Required', 'Please select a folder or load demo files first to view ' + item.textContent.trim() + '.', 'info');
       }
@@ -445,23 +543,34 @@ function setupEventListeners() {
     };
     metaDateInput.addEventListener('change', handleDateChange);
     metaDateInput.addEventListener('input', handleDateChange);
-    // Open picker when clicking anywhere on the input field
-    metaDateInput.addEventListener('click', () => {
+    // Open picker when clicking anywhere on the input field or calendar icon button
+    const openDatePicker = () => {
       if (typeof metaDateInput.showPicker === 'function') {
         try {
           metaDateInput.showPicker();
         } catch (err) {
           // Ignore if already open or user gesture blocked
         }
+      } else {
+        metaDateInput.focus();
       }
-    });
+    };
+    metaDateInput.addEventListener('click', openDatePicker);
+    const dateTriggerBtn = metaDateInput.parentElement?.querySelector('.date-picker-trigger');
+    if (dateTriggerBtn) {
+      dateTriggerBtn.addEventListener('click', openDatePicker);
+    }
   }
   
   // Database Preview Tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+      });
       btn.classList.add('active');
+      btn.setAttribute('aria-selected', 'true');
       
       const tabId = btn.getAttribute('data-tab');
       document.querySelectorAll('.tab-content').forEach(c => c.classList.add('hidden'));
@@ -545,9 +654,15 @@ function handleResetProject() {
       }
     });
 
-    document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+    document.querySelectorAll('.nav-item').forEach(i => {
+      i.classList.remove('active');
+      i.removeAttribute('aria-current');
+    });
     const navDashboard = document.getElementById('nav-dashboard') || document.getElementById('nav-scan');
-    if (navDashboard) navDashboard.classList.add('active');
+    if (navDashboard) {
+      navDashboard.classList.add('active');
+      navDashboard.setAttribute('aria-current', 'page');
+    }
 
     showToast('Project Reset', 'All cached data, paths, and material fields have been cleared.', 'info');
   }
@@ -730,6 +845,7 @@ function addLocalFolderRow(dirEntry) {
   row.className = 'path-input-row local-folder-row';
   row.dataset.dirId = dirEntry.id;
 
+  const safeFullPath = escapeHtml(dirEntry.fullPath);
   const badgeHtml = getMachineBadgeHtml(dirEntry.machineHint);
   const countChip = (typeof dirEntry.fileCount === 'number' && dirEntry.fileCount > 0)
     ? `<span class="folder-meta-chip">${dirEntry.fileCount}${dirEntry.fileCount >= 80 ? '+' : ''} files</span>`
@@ -737,15 +853,15 @@ function addLocalFolderRow(dirEntry) {
 
   row.innerHTML = `
     <div class="folder-path-input-wrapper">
-      <div class="folder-path-icon" title="Selected Local Folder">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      <div class="folder-path-icon" title="Selected Local Folder" aria-hidden="true">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
       </div>
       ${badgeHtml}
-      <input type="text" class="pasted-path-field folder-path-field" title="Folder display name (click to edit label)" value="${dirEntry.fullPath}">
+      <input type="text" class="pasted-path-field folder-path-field" aria-label="Folder display name" title="Folder display name (click to edit label)" value="${safeFullPath}">
       ${countChip}
     </div>
-    <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this folder">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    <button type="button" class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this folder" aria-label="Remove folder ${safeFullPath}">
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
     </button>
   `;
 
@@ -806,16 +922,19 @@ function addRestoredFolderRow(label = '', badgeLabel = 'Saved') {
   const row = document.createElement('div');
   row.className = 'path-input-row';
 
+  const safeLabel = escapeHtml(label);
+  const safeBadge = escapeHtml(badgeLabel);
+
   row.innerHTML = `
     <div class="folder-path-input-wrapper">
-      <div class="folder-path-icon" title="${badgeLabel} Folder">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      <div class="folder-path-icon" title="${safeBadge} Folder" aria-hidden="true">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
       </div>
-      <span class="folder-path-badge badge-default">${badgeLabel}</span>
-      <input type="text" class="pasted-path-field folder-path-field" value="${label}">
+      <span class="folder-path-badge badge-default">${safeBadge}</span>
+      <input type="text" class="pasted-path-field folder-path-field" aria-label="Folder display name" value="${safeLabel}">
     </div>
-    <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this folder">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    <button type="button" class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this folder" aria-label="Remove folder ${safeLabel}">
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
     </button>
   `;
 
@@ -1063,6 +1182,17 @@ async function handleScan() {
     setTimeout(() => {
       progress.classList.add('hidden');
       btn.disabled = false;
+
+      const matCount = Object.keys(state.materials || {}).length;
+      if (state.files.length === 0 || matCount === 0) {
+        displayScanResults();
+        document.getElementById('section-metadata').classList.add('hidden');
+        document.getElementById('section-wizard').classList.add('hidden');
+        document.getElementById('section-export').classList.add('hidden');
+        showToast('No Valid Files Found', 'Scanned the selected folders, but no supported CNC/Saw nest files (.mpr, .hop, .cpout, .txt) or materials were detected.', 'warning');
+        return;
+      }
+
       displayScanResults();
       buildWizard();
       updateDatabasePreview();
@@ -1075,7 +1205,7 @@ async function handleScan() {
       document.getElementById('section-wizard').classList.remove('hidden');
       document.getElementById('section-export').classList.remove('hidden');
 
-      showToast('Scan Successful', `Loaded ${Object.keys(state.materials).length} materials across ${totalSources} target ${totalSources === 1 ? 'folder' : 'folders'}.`, 'success');
+      showToast('Scan Successful', `Loaded ${matCount} materials across ${totalSources} target ${totalSources === 1 ? 'folder' : 'folders'}.`, 'success');
       saveSessionCache();
     }, 400);
 
@@ -1677,22 +1807,23 @@ function displayScanResults() {
   materialNames.forEach((name) => {
     const mat = state.materials[name];
     const safeKey = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeName = escapeHtml(name);
 
     // 1. Left List Item (Material Subfolders Identified)
     const li = document.createElement('li');
     li.className = 'material-item clickable-mat-item';
     li.setAttribute('data-material-key', safeKey);
-    li.style.cursor = 'pointer';
-    li.style.userSelect = 'none';
     li.title = 'Click to expand/collapse payload files for this material';
     li.innerHTML = `
-      <div style="display: flex; align-items: center; gap: 8px;">
-        <span class="left-mat-chevron" style="display: inline-flex; transition: transform 0.2s ease; color: var(--text-muted);">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>
-        </span>
-        <span style="font-weight: 600;">${name}</span>
-      </div>
-      <span class="material-tag">${mat.files.length} file${mat.files.length === 1 ? '' : 's'}</span>
+      <button type="button" class="material-item-btn" aria-expanded="false">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span class="left-mat-chevron" aria-hidden="true" style="display: inline-flex; transition: transform 0.2s ease; color: var(--text-muted);">
+            <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>
+          </span>
+          <span style="font-weight: 600;">${safeName}</span>
+        </div>
+        <span class="material-tag">${mat.files.length} file${mat.files.length === 1 ? '' : 's'}</span>
+      </button>
     `;
 
     // Click event for left panel item
@@ -1711,21 +1842,21 @@ function displayScanResults() {
     headerTr.style.userSelect = 'none';
 
     headerTr.innerHTML = `
-      <td colspan="4" style="padding: 10px 14px; background: rgba(30, 41, 59, 0.75); border-bottom: 1px solid var(--border-color);">
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <span class="chevron-icon" style="display: inline-flex; transition: transform 0.2s ease; color: var(--primary);">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <td colspan="4" style="padding: 0;">
+        <button type="button" class="mat-group-toggle-btn" aria-expanded="false" style="background: none; border: none; color: inherit; font: inherit; width: 100%; min-height: 38px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; text-align: left; padding: 10px 14px;">
+          <span style="display: flex; align-items: center; gap: 10px;">
+            <span class="chevron-icon" aria-hidden="true" style="display: inline-flex; transition: transform 0.2s ease; color: var(--neu-accent);">
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
             </span>
-            <strong style="color: var(--text-primary); font-size: 13px;">${name}</strong>
-          </div>
-          <div style="display: flex; align-items: center; gap: 12px;">
-            <span class="badge badge-secondary" style="font-size: 11px; padding: 2px 8px; font-weight: 600;">${mat.files.length} file${mat.files.length === 1 ? '' : 's'}</span>
+            <strong style="color: var(--text-primary); font-size: 13px;">${safeName}</strong>
+          </span>
+          <span style="display: flex; align-items: center; gap: 12px;">
+            <span class="badge badge-secondary">${mat.files.length} file${mat.files.length === 1 ? '' : 's'}</span>
             <span class="mat-toggle-hint" style="font-size: 11px; color: var(--text-muted);">Click to expand</span>
-          </div>
-        </div>
+          </span>
+        </button>
       </td>
     `;
 
@@ -1739,18 +1870,19 @@ function displayScanResults() {
     // 3. Right Table File Rows (Hidden when collapsed by default)
     mat.files.forEach(f => {
       const ext = f.name.split('.').pop().toUpperCase();
+      const safeExt = escapeHtml(ext);
+      const safeFileName = escapeHtml(f.name);
       const tr = document.createElement('tr');
       tr.className = `material-file-row group-files-${safeKey} hidden`;
-      tr.style.background = 'rgba(15, 23, 42, 0.4)';
 
       const statusBadge = f.isReintro 
-        ? `<span class="badge badge-warning" style="background: rgba(234, 179, 8, 0.15); color: #eab308; border: 1px solid rgba(234, 179, 8, 0.3);">Re-Intro (Excluded)</span>`
-        : `<span class="status-check"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg> Parsed</span>`;
+        ? `<span class="badge badge-warning">Re-Intro (Excluded)</span>`
+        : `<span class="status-check"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg> Parsed</span>`;
 
       tr.innerHTML = `
-        <td style="padding-left: 32px; color: var(--text-muted); font-size: 12px;">${name}</td>
-        <td style="font-weight: 500; font-family: var(--font-mono, monospace); font-size: 12px;">${f.name}</td>
-        <td><span class="badge badge-${ext.toLowerCase()}">${ext}</span></td>
+        <td style="padding-left: 32px; color: var(--text-muted); font-size: 12px;">${safeName}</td>
+        <td style="font-weight: 500; font-family: var(--font-mono); font-size: 12px;">${safeFileName}</td>
+        <td><span class="badge badge-${safeExt.toLowerCase().replace(/[^a-z0-9_-]/g, '')}">${safeExt}</span></td>
         <td>${statusBadge}</td>
       `;
       fileBody.appendChild(tr);
@@ -1772,17 +1904,20 @@ function toggleMaterialGroup(safeKey, forceState) {
   const shouldExpand = forceState !== undefined ? forceState : isCurrentlyCollapsed;
 
   const chevron = headerTr.querySelector('.chevron-icon');
+  const headerToggleBtn = headerTr.querySelector('.mat-group-toggle-btn');
+  const leftToggleBtn = leftItem ? leftItem.querySelector('.material-item-btn') : null;
   const leftChevron = leftItem ? leftItem.querySelector('.left-mat-chevron') : null;
   const hintText = headerTr.querySelector('.mat-toggle-hint');
 
   if (shouldExpand) {
     headerTr.classList.remove('collapsed');
     headerTr.classList.add('expanded');
+    if (headerToggleBtn) headerToggleBtn.setAttribute('aria-expanded', 'true');
+    if (leftToggleBtn) leftToggleBtn.setAttribute('aria-expanded', 'true');
     if (chevron) chevron.style.transform = 'rotate(90deg)';
     if (leftChevron) leftChevron.style.transform = 'rotate(90deg)';
     if (leftItem) {
-      leftItem.style.borderColor = 'var(--primary)';
-      leftItem.style.background = 'rgba(99, 102, 241, 0.12)';
+      leftItem.classList.add('is-expanded');
     }
     if (hintText) hintText.textContent = 'Click to collapse';
 
@@ -1795,11 +1930,12 @@ function toggleMaterialGroup(safeKey, forceState) {
   } else {
     headerTr.classList.remove('expanded');
     headerTr.classList.add('collapsed');
+    if (headerToggleBtn) headerToggleBtn.setAttribute('aria-expanded', 'false');
+    if (leftToggleBtn) leftToggleBtn.setAttribute('aria-expanded', 'false');
     if (chevron) chevron.style.transform = 'rotate(0deg)';
     if (leftChevron) leftChevron.style.transform = 'rotate(0deg)';
     if (leftItem) {
-      leftItem.style.borderColor = 'var(--border-color)';
-      leftItem.style.background = 'var(--bg-sidebar)';
+      leftItem.classList.remove('is-expanded');
     }
     if (hintText) hintText.textContent = 'Click to expand';
 
@@ -1832,14 +1968,15 @@ function updateExpandAllButtonState() {
   if (allHeaders.length === 0) return;
 
   const anyCollapsed = Array.from(allHeaders).some(h => h.classList.contains('collapsed'));
+  btn.setAttribute('aria-expanded', anyCollapsed ? 'false' : 'true');
   if (anyCollapsed) {
     btn.innerHTML = `
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="7 13 12 18 17 13"></polyline><polyline points="7 6 12 11 17 6"></polyline></svg>
+      <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="7 13 12 18 17 13"></polyline><polyline points="7 6 12 11 17 6"></polyline></svg>
       <span>Expand All</span>
     `;
   } else {
     btn.innerHTML = `
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="17 11 12 6 7 11"></polyline><polyline points="17 18 12 13 7 18"></polyline></svg>
+      <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="17 11 12 6 7 11"></polyline><polyline points="17 18 12 13 7 18"></polyline></svg>
       <span>Collapse All</span>
     `;
   }
@@ -1850,7 +1987,7 @@ function buildWizard() {
   const stepsContainer = document.getElementById('wizard-steps');
   stepsContainer.innerHTML = '';
   
-  Object.keys(state.materials).forEach(name => {
+  Object.keys(state.materials).forEach((name, cardIdx) => {
     const mat = state.materials[name];
     
     const card = document.createElement('div');
@@ -1876,23 +2013,27 @@ function buildWizard() {
     }
     
     const isRaw = mat.layup_required === 0;
+    const safeName = escapeHtml(name);
+    const safeMachine = escapeHtml(mat.machine_type);
+    const safeFace = escapeHtml(mat.face_material || '');
+    const safeBacker = escapeHtml(mat.backer_material || '');
     
     card.innerHTML = `
       <div class="wizard-card-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
         <div class="wizard-card-title">
           <div style="display: flex; align-items: center; gap: 8px;">
-            <h4 class="material-card-name">${name}</h4>
-            <button class="btn-rename-material" title="Rename material card" style="background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 4px; border-radius: 4px; display: flex; align-items: center; justify-content: center; transition: all 0.2s ease;">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <h4 class="material-card-name">${safeName}</h4>
+            <button type="button" class="btn-rename-material" title="Rename material card" aria-label="Rename ${safeName}">
+              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
                 <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
               </svg>
             </button>
           </div>
-          <p>Target Machine: <strong style="color: var(--secondary);">${mat.machine_type}</strong></p>
+          <p>Target Machine: <strong style="color: var(--neu-accent);">${safeMachine}</strong></p>
         </div>
-        <button class="btn-delete-material" title="Delete material card from memory" style="background: none; border: none; color: #ef4444; cursor: pointer; padding: 6px; border-radius: 6px; transition: all 0.2s ease; display: flex; align-items: center; justify-content: center;">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <button type="button" class="btn-delete-material" title="Delete material card from memory" aria-label="Delete ${safeName}">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="3 6 5 6 21 6"></polyline>
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
             <line x1="10" y1="11" x2="10" y2="17"></line>
@@ -1902,10 +2043,10 @@ function buildWizard() {
       </div>
       
       <div class="layup-fields">
-        <div class="form-row-grid" style="grid-template-columns: 1fr 1fr 1fr auto; gap: 16px; align-items: end;">
+        <div class="form-row-grid wizard-card-top-grid">
           <div class="form-group">
-            <label>Core Substrate</label>
-            <select class="input-core">
+            <label for="wiz-${cardIdx}-core">Core Substrate</label>
+            <select id="wiz-${cardIdx}-core" class="input-core">
               <option value="PB" ${mat.core_substrate === 'PB' ? 'selected' : ''}>Particle Board (PB)</option>
               <option value="MDF" ${mat.core_substrate === 'MDF' ? 'selected' : ''}>MDF</option>
               <option value="Ply" ${mat.core_substrate === 'Ply' || mat.core_substrate === 'Plywood' ? 'selected' : ''}>Plywood (Ply)</option>
@@ -1915,12 +2056,12 @@ function buildWizard() {
             </select>
           </div>
           <div class="form-group">
-            <label>Thickness (in)</label>
-            <input type="number" step="0.001" min="0" class="input-thickness" value="${mat.thickness}">
+            <label for="wiz-${cardIdx}-thickness">Thickness (in)</label>
+            <input id="wiz-${cardIdx}-thickness" type="number" step="0.001" min="0" class="input-thickness" value="${mat.thickness}">
           </div>
           <div class="form-group">
-            <label>Grain Direction</label>
-            <select class="input-grain">
+            <label for="wiz-${cardIdx}-grain">Grain Direction</label>
+            <select id="wiz-${cardIdx}-grain" class="input-grain">
               <option value="Horizontal" ${mat.grain_direction === 'Horizontal' ? 'selected' : ''}>Horizontal</option>
               <option value="Vertical" ${mat.grain_direction === 'Vertical' ? 'selected' : ''}>Vertical</option>
               <option value="No Grain" ${mat.grain_direction === 'No Grain' ? 'selected' : ''}>No Grain</option>
@@ -1940,12 +2081,12 @@ function buildWizard() {
         
         <div class="form-row-grid">
           <div class="form-group">
-            <label>Face Up Veneer/Laminate</label>
-            <input type="text" class="input-face" placeholder="Face Up Veneer/Laminate" value="${mat.face_material || ''}" ${isRaw || isSolidSurface ? 'disabled' : ''}>
+            <label for="wiz-${cardIdx}-face">Face Up Veneer/Laminate</label>
+            <input id="wiz-${cardIdx}-face" type="text" class="input-face" placeholder="Face Up Veneer/Laminate" value="${safeFace}" ${isRaw || isSolidSurface ? 'disabled' : ''}>
           </div>
           <div class="form-group">
-            <label>Face Down Veneer/Laminate</label>
-            <input type="text" class="input-backer" placeholder="Face Down Veneer/Laminate" value="${mat.backer_material || ''}" ${isRaw || isSolidSurface ? 'disabled' : ''}>
+            <label for="wiz-${cardIdx}-backer">Face Down Veneer/Laminate</label>
+            <input id="wiz-${cardIdx}-backer" type="text" class="input-backer" placeholder="Face Down Veneer/Laminate" value="${safeBacker}" ${isRaw || isSolidSurface ? 'disabled' : ''}>
           </div>
         </div>
         
@@ -2224,13 +2365,17 @@ function renderCardDimensionsBadge(mat) {
       const { rawX, rawY, finX, finY, tagText } = resolveSheetDimensions(sheet, mat);
 
       const trimStatusHtml = (sheet.hasTrim !== false)
-        ? `<span style="margin-left: 8px; font-size: 11px; opacity: 0.9;">Trim? <span style="color: #22c55e; font-weight: bold; font-size: 13px;">✓</span></span>`
-        : `<span style="margin-left: 8px; font-size: 11px; opacity: 0.9;">Trim? <span style="color: #ef4444; font-weight: bold; font-size: 13px;">✕</span></span>`;
+        ? `<span style="margin-left: 8px; font-size: 11px; opacity: 0.9;">Trim? <span style="color: var(--success); font-weight: bold; font-size: 13px;">✓</span></span>`
+        : `<span style="margin-left: 8px; font-size: 11px; opacity: 0.9;">Trim? <span style="color: var(--danger); font-weight: bold; font-size: 13px;">✕</span></span>`;
+
+      const safeMatKey = escapeHtml(mat.key);
+      const safeFileName = escapeHtml(sheet.fileName || 'Nest');
+      const safeTagText = tagText ? escapeHtml(tagText) : '';
 
       const actionBtnHtml = sheet.is_modified
-        ? `<button class="btn-reset-sheet-size" data-mat-key="${mat.key}" data-sheet-idx="${idx}" title="Revert to automated sizing">✕</button>`
-        : `<button class="btn-edit-sheet-size" data-mat-key="${mat.key}" data-sheet-idx="${idx}" title="Manually edit sheet size">
-             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        ? `<button type="button" class="btn-reset-sheet-size" data-mat-key="${safeMatKey}" data-sheet-idx="${idx}" title="Revert to automated sizing" aria-label="Revert sheet ${idx + 1} to automated sizing">✕</button>`
+        : `<button type="button" class="btn-edit-sheet-size" data-mat-key="${safeMatKey}" data-sheet-idx="${idx}" title="Manually edit sheet size" aria-label="Edit sheet ${idx + 1} size">
+             <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
                <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
              </svg>
@@ -2238,8 +2383,8 @@ function renderCardDimensionsBadge(mat) {
 
       const hasCustom = !!sheet.custom_layup;
       const customLayupBtnHtml = `
-        <button class="btn-custom-layup ${hasCustom ? 'has-custom' : ''}" data-mat-key="${mat.key}" data-sheet-idx="${idx}" title="${hasCustom ? 'Edit Custom Lay-Up Diagram' : 'Open Custom Lay-Up Wizard'}">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <button type="button" class="btn-custom-layup ${hasCustom ? 'has-custom' : ''}" data-mat-key="${safeMatKey}" data-sheet-idx="${idx}" title="${hasCustom ? 'Edit Custom Lay-Up Diagram' : 'Open Custom Lay-Up Wizard'}" aria-label="${hasCustom ? 'Edit custom lay-up diagram' : 'Open custom lay-up wizard'} for sheet ${idx + 1}">
+          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
             <line x1="12" y1="3" x2="12" y2="21" stroke-dasharray="3 3"></line>
           </svg>
@@ -2249,8 +2394,8 @@ function renderCardDimensionsBadge(mat) {
 
       return `
         <div class="sheet-dimension-item" style="display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); align-items: center;">
-          <span>Sheet ${idx + 1} (${sheet.fileName || 'Nest'}): ${trimStatusHtml}</span>
-          <span>Raw: <strong>${rawX.toFixed(1)}" x ${rawY.toFixed(1)}"</strong> | Final: <strong>${finX.toFixed(1)}" x ${finY.toFixed(1)}"${tagText ? ' ' + tagText : ''}</strong>${actionBtnHtml}${customLayupBtnHtml}</span>
+          <span>Sheet ${idx + 1} (${safeFileName}): ${trimStatusHtml}</span>
+          <span>Raw: <strong>${rawX.toFixed(1)}" x ${rawY.toFixed(1)}"</strong> | Final: <strong>${finX.toFixed(1)}" x ${finY.toFixed(1)}"${safeTagText ? ' ' + safeTagText : ''}</strong>${actionBtnHtml}${customLayupBtnHtml}</span>
         </div>
       `;
     }).join('')}
@@ -2327,11 +2472,11 @@ function updateDatabasePreview() {
   
   metaRows.innerHTML = `
     <tr>
-      <td>${state.metadata.jobNumber || '<span class="text-muted">None</span>'}</td>
-      <td>${state.metadata.client || '<span class="text-muted">None</span>'}</td>
-      <td>${state.metadata.projectName || '<span class="text-muted">None</span>'}</td>
-      <td>${state.metadata.dateProcessed || '<span class="text-muted">None</span>'}</td>
-      <td>${state.metadata.operatorName || '<span class="text-muted">None</span>'}</td>
+      <td class="mono-cell">${state.metadata.jobNumber ? escapeHtml(state.metadata.jobNumber) : '<span class="text-muted">None</span>'}</td>
+      <td>${state.metadata.client ? escapeHtml(state.metadata.client) : '<span class="text-muted">None</span>'}</td>
+      <td>${state.metadata.projectName ? escapeHtml(state.metadata.projectName) : '<span class="text-muted">None</span>'}</td>
+      <td class="mono-cell">${state.metadata.dateProcessed ? escapeHtml(state.metadata.dateProcessed) : '<span class="text-muted">None</span>'}</td>
+      <td>${state.metadata.operatorName ? escapeHtml(state.metadata.operatorName) : '<span class="text-muted">None</span>'}</td>
     </tr>
   `;
   
@@ -2345,22 +2490,22 @@ function updateDatabasePreview() {
     const customLayupTooltip = hasCustomLayup ? (typeof row.custom_layup === 'string' ? row.custom_layup : JSON.stringify(row.custom_layup)) : '';
     
     tr.innerHTML = `
-      <td><strong>${row.material_name}</strong></td>
-      <td>${row.machine_type}</td>
-      <td><span class="badge" style="background-color: var(--primary); color: #fff;">${row.quantity}</span></td>
-      <td><span class="badge" style="background-color: ${isLayUp ? 'rgba(76, 175, 80, 0.15)' : 'rgba(255, 255, 255, 0.05)'}; color: ${isLayUp ? 'var(--success)' : 'var(--text-muted)'};">${isLayUp ? 'TRUE' : 'FALSE'}</span></td>
-      <td>${isLayUp ? (row.faceUp_matl || '<em>empty</em>') : '<span class="text-muted">NULL</span>'}</td>
-      <td>${row.core_substrate || '<em>empty</em>'}</td>
-      <td>${isLayUp ? (row.faceDown_matl || '<em>empty</em>') : '<span class="text-muted">NULL</span>'}</td>
-      <td>${row.thickness.toFixed(3)}"</td>
-      <td>${row.grain_direction}</td>
-      <td>${row.final_length.toFixed(2)}</td>
-      <td>${row.final_width.toFixed(2)}</td>
-      <td>${row.raw_max_x.toFixed(2)}</td>
-      <td>${row.raw_max_y.toFixed(2)}</td>
-      <td><span class="badge" style="background-color: ${isWhole ? 'rgba(59, 130, 246, 0.15)' : 'rgba(255, 255, 255, 0.05)'}; color: ${isWhole ? '#3b82f6' : 'var(--text-muted)'};">${isWhole ? 'TRUE' : 'FALSE'}</span></td>
-      <td>${hasCustomLayup ? `<span class="badge" style="background-color: rgba(168, 85, 247, 0.15); color: #a855f7; cursor: help;" title="${customLayupTooltip.replace(/"/g, '&quot;')}">Custom ✓</span>` : '<span class="text-muted">NULL</span>'}</td>
-      <td>${row.fileName ? `<span style="font-family: 'JetBrains Mono', monospace; font-size: 11px;">${row.fileName}</span>` : '<span class="text-muted">NULL</span>'}</td>
+      <td><strong>${escapeHtml(row.material_name)}</strong></td>
+      <td>${escapeHtml(row.machine_type)}</td>
+      <td class="mono-cell"><span class="badge badge-qty">${row.quantity}</span></td>
+      <td><span class="badge ${isLayUp ? 'badge-true' : 'badge-false'}">${isLayUp ? 'TRUE' : 'FALSE'}</span></td>
+      <td>${isLayUp ? (row.faceUp_matl ? escapeHtml(row.faceUp_matl) : '<em>empty</em>') : '<span class="text-muted">NULL</span>'}</td>
+      <td>${row.core_substrate ? escapeHtml(row.core_substrate) : '<em>empty</em>'}</td>
+      <td>${isLayUp ? (row.faceDown_matl ? escapeHtml(row.faceDown_matl) : '<em>empty</em>') : '<span class="text-muted">NULL</span>'}</td>
+      <td class="mono-cell">${row.thickness.toFixed(3)}"</td>
+      <td>${escapeHtml(row.grain_direction)}</td>
+      <td class="mono-cell">${row.final_length.toFixed(2)}</td>
+      <td class="mono-cell">${row.final_width.toFixed(2)}</td>
+      <td class="mono-cell">${row.raw_max_x.toFixed(2)}</td>
+      <td class="mono-cell">${row.raw_max_y.toFixed(2)}</td>
+      <td><span class="badge ${isWhole ? 'badge-info-pill' : 'badge-false'}">${isWhole ? 'TRUE' : 'FALSE'}</span></td>
+      <td>${hasCustomLayup ? `<span class="badge badge-custom-pill" title="${escapeHtml(customLayupTooltip)}">Custom ✓</span>` : '<span class="text-muted">NULL</span>'}</td>
+      <td>${row.fileName ? `<span class="mono-cell" style="font-size: 11px;">${escapeHtml(row.fileName)}</span>` : '<span class="text-muted">NULL</span>'}</td>
     `;
     summaryRows.appendChild(tr);
   });
@@ -2528,7 +2673,7 @@ async function handleExportSqlite() {
     if (exportBtn) {
       exportBtn.disabled = false;
       exportBtn.innerHTML = `
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
         Write project_data.db to target directory
       `;
     }
@@ -3170,24 +3315,72 @@ function normalizeDimensions(dimStr) {
   return { length, width };
 }
 
-// Toast Notification System
+// Toast Notification System (Ecosystem Floating Card + SVG Status Icon)
 function showToast(title, message, type = 'success') {
   const container = document.getElementById('toast-container');
+  if (!container) return;
+  const iconMap = {
+    success: '<svg aria-hidden="true" class="toast-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>',
+    error: '<svg aria-hidden="true" class="toast-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>',
+    warning: '<svg aria-hidden="true" class="toast-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>',
+    info: '<svg aria-hidden="true" class="toast-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>',
+  };
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
+  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
   toast.innerHTML = `
+    ${iconMap[type] || iconMap.info}
     <div class="toast-content">
-      <h5>${title}</h5>
-      <p>${message}</p>
+      <h5>${escapeHtml(title)}</h5>
+      <p>${escapeHtml(message)}</p>
     </div>
+    <button type="button" class="toast-close" aria-label="Dismiss notification">&times;</button>
   `;
   container.appendChild(toast);
-  
-  // Remove toast after animation
-  setTimeout(() => {
-    toast.style.animation = 'toastIn 0.3s reverse';
-    setTimeout(() => toast.remove(), 300);
-  }, 4000);
+
+  let dismissTimer = null;
+  let fadeTimer = null;
+  let isPaused = false;
+
+  const dismissToast = () => {
+    clearTimeout(dismissTimer);
+    clearTimeout(fadeTimer);
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(10px)';
+    toast.style.transition = 'all 0.2s ease';
+    fadeTimer = setTimeout(() => toast.remove(), 220);
+  };
+
+  const scheduleDismiss = (delay = 4200) => {
+    clearTimeout(dismissTimer);
+    if (!isPaused) {
+      dismissTimer = setTimeout(dismissToast, delay);
+    }
+  };
+
+  const closeBtn = toast.querySelector('.toast-close');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', dismissToast);
+  }
+
+  toast.addEventListener('mouseenter', () => {
+    isPaused = true;
+    clearTimeout(dismissTimer);
+  });
+  toast.addEventListener('mouseleave', () => {
+    isPaused = false;
+    scheduleDismiss(2500);
+  });
+  toast.addEventListener('focusin', () => {
+    isPaused = true;
+    clearTimeout(dismissTimer);
+  });
+  toast.addEventListener('focusout', () => {
+    isPaused = false;
+    scheduleDismiss(2500);
+  });
+
+  scheduleDismiss(4200);
 }
 
 // Render Printable Pull Sheet Report matching pull sheet example.pdf
@@ -3293,14 +3486,14 @@ function renderPullSheetReport() {
       <div class="ps-header-top">
         <div style="display: flex; align-items: center; gap: 10px;">
           <img src="${logoUrl}" alt="Corporate Interiors Logo" style="height: 32px; width: auto; object-fit: contain;">
-          <span>Drawn by: ${operatorName}</span>
+          <span>Drawn by: ${escapeHtml(operatorName)}</span>
         </div>
         <h2 class="ps-header-title">Pull Sheet</h2>
-        <span>${dateProcessed}</span>
+        <span>${escapeHtml(dateProcessed)}</span>
       </div>
       <div class="ps-header-sub">
-        <span>${projectSubheader}</span>
-        <span>Job #: ${jobNumber}</span>
+        <span>${escapeHtml(projectSubheader)}</span>
+        <span>Job #: ${escapeHtml(jobNumber)}</span>
       </div>
     </div>
   `;
@@ -3312,12 +3505,13 @@ function renderPullSheetReport() {
   } else {
     machineKeys.forEach(mType => {
       const group = machineGroups[mType];
+      const safeMachineType = escapeHtml(mType);
 
       // Category A: Direct-to-Machine Items
       if (group.direct.length > 0) {
         html += `
           <div class="ps-section">
-            <h3 class="ps-section-title">${mType}</h3>
+            <h3 class="ps-section-title">${safeMachineType}</h3>
         `;
         group.direct.forEach(mat => {
           const consolidatedRows = getConsolidatedMaterialRows().filter(r => r.material_name === mat.name && r.machine_type === mat.machine_type);
@@ -3340,7 +3534,7 @@ function renderPullSheetReport() {
             const offcutNote = isCustomSize ? ' - If offcut is available' : '';
 
             html += `
-              <div class="ps-direct-item">(${r.quantity}) ${thickStr} ${cleanTitle} ${boundsStr}${offcutNote}</div>
+              <div class="ps-direct-item">(${r.quantity}) ${escapeHtml(thickStr)} ${escapeHtml(cleanTitle)} ${escapeHtml(boundsStr)}${offcutNote}</div>
             `;
           });
         });
@@ -3351,7 +3545,7 @@ function renderPullSheetReport() {
       if (group.layup.length > 0) {
         html += `
           <div class="ps-section">
-            <h3 class="ps-section-title">Spray Booth --> then ${mType}</h3>
+            <h3 class="ps-section-title">Spray Booth --> then ${safeMachineType}</h3>
         `;
         group.layup.forEach(mat => {
           const consolidatedRows = getConsolidatedMaterialRows().filter(r => r.material_name === mat.name && r.machine_type === mat.machine_type);
@@ -3382,7 +3576,7 @@ function renderPullSheetReport() {
             if (r.custom_layup) {
               const runName = r.custom_layup.runFileName || r.fileName || '';
               if (runName) {
-                runBadgeHtml = `<div class="ps-layup-run-badge">${runName}</div>`;
+                runBadgeHtml = `<div class="ps-layup-run-badge">${escapeHtml(runName)}</div>`;
               }
               stackHtml = `
                 <div class="ps-layup-diagram-container">
@@ -3407,9 +3601,9 @@ function renderPullSheetReport() {
               
               stackHtml = `
                 <div class="ps-layup-stack">
-                  <div class="ps-stack-tier">${topLayer}</div>
+                  <div class="ps-stack-tier">${escapeHtml(topLayer)}</div>
                   <div class="ps-stack-divider"></div>
-                  <div class="ps-stack-tier">${bottomLayer}</div>
+                  <div class="ps-stack-tier">${escapeHtml(bottomLayer)}</div>
                 </div>
               `;
             } else {
@@ -3418,11 +3612,11 @@ function renderPullSheetReport() {
               const displayFaceDown = faceDown || 'BKR';
               stackHtml = `
                 <div class="ps-layup-stack">
-                  <div class="ps-stack-tier">${displayFaceUp}</div>
+                  <div class="ps-stack-tier">${escapeHtml(displayFaceUp)}</div>
                   <div class="ps-stack-divider"></div>
-                  <div class="ps-stack-tier">${core}</div>
+                  <div class="ps-stack-tier">${escapeHtml(core)}</div>
                   <div class="ps-stack-divider"></div>
-                  <div class="ps-stack-tier">${displayFaceDown}</div>
+                  <div class="ps-stack-tier">${escapeHtml(displayFaceDown)}</div>
                 </div>
               `;
             }
@@ -3438,9 +3632,9 @@ function renderPullSheetReport() {
                 ${stackHtml}
                 <div class="ps-layup-dims">
                   ${runBadgeHtml}
-                  <div>${thickStr} ${boundsStr}</div>
+                  <div>${escapeHtml(thickStr)} ${escapeHtml(boundsStr)}</div>
                   ${offcutNoteHtml}
-                  <div style="font-size: 12px; font-weight: normal; margin-top: 4px; color: #444;">${grainDisplay}</div>
+                  <div style="font-size: 12px; font-weight: normal; margin-top: 4px; color: #444;">${escapeHtml(grainDisplay)}</div>
                 </div>
               </div>
             `;
@@ -3547,6 +3741,7 @@ function restoreSessionCache() {
 
       if (document.getElementById('section-metadata')) document.getElementById('section-metadata').classList.remove('hidden');
       if (document.getElementById('section-wizard')) document.getElementById('section-wizard').classList.remove('hidden');
+      if (document.getElementById('section-export')) document.getElementById('section-export').classList.remove('hidden');
     }
     return true;
   } catch (e) {
@@ -3768,16 +3963,22 @@ function applyImportedJobData(jobData, fileName = '') {
     if (document.getElementById('settings-offcut')) document.getElementById('settings-offcut').value = state.settings.minOffcutDim;
   }
 
-  // 3. Restore queued folder labels cleanly
+  // 3. Clear any stale handles and restore queued folder labels cleanly
+  state.selectedDirectories = [];
+  state.directoryHandle = null;
+  state.pastedPath = '';
+  const container = document.getElementById('paths-list-container');
+  if (container) {
+    container.innerHTML = '';
+  }
+
   const pathsList = (jobData.pastedPathsList && Array.isArray(jobData.pastedPathsList) && jobData.pastedPathsList.length > 0)
     ? jobData.pastedPathsList
     : (jobData.pastedPath ? [jobData.pastedPath] : []);
 
   if (pathsList.length > 0) {
     state.pastedPath = pathsList[0];
-    const container = document.getElementById('paths-list-container');
     if (container) {
-      container.innerHTML = '';
       pathsList.forEach(pathVal => {
         addRestoredFolderRow(pathVal, 'Imported');
       });
@@ -4019,7 +4220,7 @@ function generateCustomLayupSvg(layupData) {
     return `
       <g transform="translate(${cx}, ${cy})">
         <rect x="${-pillW / 2}" y="-11" width="${pillW}" height="22" rx="11" ry="11" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
-        <text x="0" y="3.5" font-family="'Outfit', 'Inter', sans-serif" font-size="10" font-weight="700" fill="#d32f2f" text-anchor="middle">${cleanText}</text>
+        <text x="0" y="3.5" font-family="'Outfit', 'Inter', sans-serif" font-size="10" font-weight="700" fill="#d32f2f" text-anchor="middle">${escapeHtml(cleanText)}</text>
       </g>
     `;
   }
@@ -4035,7 +4236,7 @@ function generateCustomLayupSvg(layupData) {
       <g>
         <circle cx="${tx}" cy="${ty}" r="2.5" fill="#d32f2f"/>
         <polyline points="${tx},${ty} ${ex},${ey} ${sx},${ey}" fill="none" stroke="#d32f2f" stroke-width="1.2"/>
-        <text x="${textX}" y="${ey + 3.5}" font-family="'Outfit', 'Inter', sans-serif" font-size="10" font-weight="700" fill="#d32f2f" text-anchor="${textAnchor}">${cleanText}</text>
+        <text x="${textX}" y="${ey + 3.5}" font-family="'Outfit', 'Inter', sans-serif" font-size="10" font-weight="700" fill="#d32f2f" text-anchor="${textAnchor}">${escapeHtml(cleanText)}</text>
       </g>
     `;
   }
@@ -4158,6 +4359,8 @@ function generateCustomLayupSvg(layupData) {
   `;
 }
 
+let lastFocusedBeforeModal = null;
+
 // Open Lay-Up Wizard for a specific material and sheet
 function openLayupWizard(matKey, sheetIdx) {
   const mat = state.materials[matKey];
@@ -4173,6 +4376,8 @@ function openLayupWizard(matKey, sheetIdx) {
   const splitOrientation = existing.splitOrientation || 'vertical';
   const defaultSplitPos = splitOrientation === 'vertical' ? sheetLength / 2 : sheetWidth / 2;
   const splitPos = existing.splitPos !== undefined ? existing.splitPos : defaultSplitPos;
+
+  lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   currentLayupState = {
     matKey: matKey,
@@ -4207,19 +4412,35 @@ function openLayupWizard(matKey, sheetIdx) {
   if (selectPrecision) selectPrecision.value = currentLayupState.precision;
   if (revertBtn) revertBtn.style.display = currentLayupState.hasExisting ? 'block' : 'none';
 
+  const appShell = document.querySelector('.app-container');
+  if (appShell) appShell.setAttribute('inert', '');
+
   if (modal) modal.classList.remove('hidden');
 
   renderLayupKonvaCanvas();
+
+  if (modal) {
+    const focusTarget = document.getElementById('btn-close-layup-modal') || modal.querySelector('button, input, select, [tabindex]:not([tabindex="-1"])');
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      focusTarget.focus();
+    }
+  }
 }
 
 function closeLayupModal() {
   const modal = document.getElementById('layup-wizard-modal');
   if (modal) modal.classList.add('hidden');
+  const appShell = document.querySelector('.app-container');
+  if (appShell) appShell.removeAttribute('inert');
   if (layupKonvaStage) {
     layupKonvaStage.destroy();
     layupKonvaStage = null;
   }
   currentLayupState = null;
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function' && lastFocusedBeforeModal.isConnected) {
+    lastFocusedBeforeModal.focus();
+  }
+  lastFocusedBeforeModal = null;
 }
 
 // Render Interactive Konva Canvas
@@ -4246,6 +4467,50 @@ function renderLayupKonvaCanvas() {
 
   const layer = new Konva.Layer();
   const stateObj = currentLayupState;
+  const isDarkTheme = document.documentElement.classList.contains('dark');
+  const palette = isDarkTheme ? {
+    halfAFill: '#243447',
+    halfBFill: '#2d3f54',
+    halfStroke: 'rgba(138, 180, 248, 0.45)',
+    accent: '#8ab4f8',
+    extStroke: '#9aa0a6',
+    dimText: '#e8eaed',
+    grainColor: '#9aa0a6',
+    pillBg: '#202124',
+    pillStroke: '#8ab4f8',
+    pillText: '#e8eaed',
+    pillHoverBg: '#1d7cf2',
+    pillHoverText: '#ffffff',
+    handleBg: '#1d7cf2',
+    handleStroke: '#ffffff',
+    badgeBg: '#202124',
+    badgeText: '#8ab4f8',
+    badgeHoverBg: '#1d7cf2',
+    badgeHoverText: '#ffffff',
+    uiFont: 'Plus Jakarta Sans',
+    monoFont: 'JetBrains Mono'
+  } : {
+    halfAFill: '#dbeafe',
+    halfBFill: '#eff6ff',
+    halfStroke: 'rgba(26, 115, 232, 0.45)',
+    accent: '#1a73e8',
+    extStroke: '#64748b',
+    dimText: '#2d3748',
+    grainColor: '#4a5568',
+    pillBg: '#ffffff',
+    pillStroke: '#1a73e8',
+    pillText: '#1e293b',
+    pillHoverBg: '#1d7cf2',
+    pillHoverText: '#ffffff',
+    handleBg: '#1d7cf2',
+    handleStroke: '#ffffff',
+    badgeBg: '#ffffff',
+    badgeText: '#1a73e8',
+    badgeHoverBg: '#1d7cf2',
+    badgeHoverText: '#ffffff',
+    uiFont: 'Plus Jakarta Sans',
+    monoFont: 'JetBrains Mono'
+  };
 
   const totalL = stateObj.sheetLength || 96;
   const totalW = stateObj.sheetWidth || 48;
@@ -4276,8 +4541,8 @@ function renderLayupKonvaCanvas() {
     y: originY,
     width: isVert ? stateObj.splitPos * scale : sheetPxW,
     height: isVert ? sheetPxH : stateObj.splitPos * scale,
-    fill: '#1e3a5f',
-    stroke: 'rgba(56, 189, 248, 0.4)',
+    fill: palette.halfAFill,
+    stroke: palette.halfStroke,
     strokeWidth: 1
   });
 
@@ -4286,8 +4551,8 @@ function renderLayupKonvaCanvas() {
     y: isVert ? originY : originY + stateObj.splitPos * scale,
     width: isVert ? sheetPxW - stateObj.splitPos * scale : sheetPxW,
     height: isVert ? sheetPxH : sheetPxH - stateObj.splitPos * scale,
-    fill: '#244366',
-    stroke: 'rgba(56, 189, 248, 0.4)',
+    fill: palette.halfBFill,
+    stroke: palette.halfStroke,
     strokeWidth: 1
   });
 
@@ -4300,7 +4565,7 @@ function renderLayupKonvaCanvas() {
     y: originY,
     width: sheetPxW,
     height: sheetPxH,
-    stroke: '#38bdf8',
+    stroke: palette.accent,
     strokeWidth: 1.5,
     cornerRadius: 2,
     listening: false
@@ -4319,17 +4584,17 @@ function renderLayupKonvaCanvas() {
       // Vertical double-ended arrow
       const line = new Konva.Line({
         points: [0, -14, 0, 14],
-        stroke: '#94a3b8',
+        stroke: palette.grainColor,
         strokeWidth: 1.2
       });
       const tipTop = new Konva.Line({
         points: [-4, -9, 0, -14, 4, -9],
-        stroke: '#94a3b8',
+        stroke: palette.grainColor,
         strokeWidth: 1.2
       });
       const tipBottom = new Konva.Line({
         points: [-4, 9, 0, 14, 4, 9],
-        stroke: '#94a3b8',
+        stroke: palette.grainColor,
         strokeWidth: 1.2
       });
       const txt = new Konva.Text({
@@ -4337,8 +4602,8 @@ function renderLayupKonvaCanvas() {
         y: 12,
         text: 'Grain',
         fontSize: 9,
-        fontFamily: 'Inter',
-        fill: '#94a3b8',
+        fontFamily: palette.uiFont,
+        fill: palette.grainColor,
         rotation: -90
       });
       gGroup.add(line, tipTop, tipBottom, txt);
@@ -4346,17 +4611,17 @@ function renderLayupKonvaCanvas() {
       // Horizontal double-ended arrow (default)
       const line = new Konva.Line({
         points: [-14, 0, 14, 0],
-        stroke: '#94a3b8',
+        stroke: palette.grainColor,
         strokeWidth: 1.2
       });
       const tipLeft = new Konva.Line({
         points: [-9, -4, -14, 0, -9, 4],
-        stroke: '#94a3b8',
+        stroke: palette.grainColor,
         strokeWidth: 1.2
       });
       const tipRight = new Konva.Line({
         points: [9, -4, 14, 0, 9, 4],
-        stroke: '#94a3b8',
+        stroke: palette.grainColor,
         strokeWidth: 1.2
       });
       const txt = new Konva.Text({
@@ -4365,8 +4630,8 @@ function renderLayupKonvaCanvas() {
         width: 30,
         text: 'Grain',
         fontSize: 9,
-        fontFamily: 'Inter',
-        fill: '#94a3b8',
+        fontFamily: palette.uiFont,
+        fill: palette.grainColor,
         align: 'center'
       });
       gGroup.add(line, tipLeft, tipRight, txt);
@@ -4386,7 +4651,7 @@ function renderLayupKonvaCanvas() {
     const textStr = labelText || (isPillA ? 'Laminate A' : 'Laminate B');
     const pillGroup = new Konva.Group();
 
-    const measurer = new Konva.Text({ text: textStr, fontSize: 12, fontFamily: 'Outfit', fontStyle: 'bold' });
+    const measurer = new Konva.Text({ text: textStr, fontSize: 12, fontFamily: palette.uiFont, fontStyle: 'bold' });
     const textW = Math.max(36, measurer.width());
     const pillW = textW + 24;
     const pillH = 26;
@@ -4396,11 +4661,11 @@ function renderLayupKonvaCanvas() {
       y: -pillH / 2,
       width: pillW,
       height: pillH,
-      fill: '#0f172a',
-      stroke: '#38bdf8',
+      fill: palette.pillBg,
+      stroke: palette.pillStroke,
       strokeWidth: 1.5,
       cornerRadius: 13,
-      shadowColor: 'rgba(0,0,0,0.5)',
+      shadowColor: 'rgba(0,0,0,0.22)',
       shadowBlur: 6,
       shadowOffset: { x: 0, y: 2 }
     });
@@ -4411,22 +4676,24 @@ function renderLayupKonvaCanvas() {
       width: pillW,
       text: textStr,
       fontSize: 12,
-      fontFamily: 'Outfit',
+      fontFamily: palette.uiFont,
       fontStyle: 'bold',
-      fill: '#ffffff',
+      fill: palette.pillText,
       align: 'center'
     });
 
     pillGroup.add(bg, txt);
 
     pillGroup.on('mouseover', () => {
-      bg.fill('#0284c7');
+      bg.fill(palette.pillHoverBg);
+      txt.fill(palette.pillHoverText);
       layupKonvaStage.container().style.cursor = 'pointer';
       layer.batchDraw();
     });
 
     pillGroup.on('mouseout', () => {
-      bg.fill('#0f172a');
+      bg.fill(palette.pillBg);
+      txt.fill(palette.pillText);
       layupKonvaStage.container().style.cursor = 'default';
       layer.batchDraw();
     });
@@ -4441,7 +4708,7 @@ function renderLayupKonvaCanvas() {
         else stateObj.labelB = cleanStr;
         
         txt.text(cleanStr);
-        const m = new Konva.Text({ text: cleanStr, fontSize: 12, fontFamily: 'Outfit', fontStyle: 'bold' });
+        const m = new Konva.Text({ text: cleanStr, fontSize: 12, fontFamily: palette.uiFont, fontStyle: 'bold' });
         const exactTextW = Math.max(36, m.width());
         const exactPillW = exactTextW + 24;
 
@@ -4462,11 +4729,11 @@ function renderLayupKonvaCanvas() {
 
   // 4. Fixed Dimension Lines (Top Length & Left Width)
   const topDimY = originY - 18;
-  const topExt1 = new Konva.Line({ points: [originX, originY - 24, originX, originY], stroke: '#64748b', strokeWidth: 1 });
-  const topExt2 = new Konva.Line({ points: [originX + sheetPxW, originY - 24, originX + sheetPxW, originY], stroke: '#64748b', strokeWidth: 1 });
-  const topLine = new Konva.Line({ points: [originX, topDimY, originX + sheetPxW, topDimY], stroke: '#38bdf8', strokeWidth: 1 });
-  const topTick1 = new Konva.Line({ points: [originX - 4, topDimY + 4, originX + 4, topDimY - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
-  const topTick2 = new Konva.Line({ points: [originX + sheetPxW - 4, topDimY + 4, originX + sheetPxW + 4, topDimY - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
+  const topExt1 = new Konva.Line({ points: [originX, originY - 24, originX, originY], stroke: palette.extStroke, strokeWidth: 1 });
+  const topExt2 = new Konva.Line({ points: [originX + sheetPxW, originY - 24, originX + sheetPxW, originY], stroke: palette.extStroke, strokeWidth: 1 });
+  const topLine = new Konva.Line({ points: [originX, topDimY, originX + sheetPxW, topDimY], stroke: palette.accent, strokeWidth: 1 });
+  const topTick1 = new Konva.Line({ points: [originX - 4, topDimY + 4, originX + 4, topDimY - 4], stroke: palette.accent, strokeWidth: 1.5 });
+  const topTick2 = new Konva.Line({ points: [originX + sheetPxW - 4, topDimY + 4, originX + sheetPxW + 4, topDimY - 4], stroke: palette.accent, strokeWidth: 1.5 });
   
   const topText = new Konva.Text({
     x: originX,
@@ -4474,28 +4741,28 @@ function renderLayupKonvaCanvas() {
     width: sheetPxW,
     text: formatLayupDimension(totalL, useFeetInches, stateObj.precision),
     fontSize: 13,
-    fontFamily: 'Outfit',
+    fontFamily: palette.monoFont,
     fontStyle: 'bold',
-    fill: '#e2e8f0',
+    fill: palette.dimText,
     align: 'center'
   });
   layer.add(topExt1, topExt2, topLine, topTick1, topTick2, topText);
 
   const leftDimX = originX - 18;
-  const leftExt1 = new Konva.Line({ points: [originX - 24, originY, originX, originY], stroke: '#64748b', strokeWidth: 1 });
-  const leftExt2 = new Konva.Line({ points: [originX - 24, originY + sheetPxH, originX, originY + sheetPxH], stroke: '#64748b', strokeWidth: 1 });
-  const leftLine = new Konva.Line({ points: [leftDimX, originY, leftDimX, originY + sheetPxH], stroke: '#38bdf8', strokeWidth: 1 });
-  const leftTick1 = new Konva.Line({ points: [leftDimX - 4, originY + 4, leftDimX + 4, originY - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
-  const leftTick2 = new Konva.Line({ points: [leftDimX - 4, originY + sheetPxH + 4, leftDimX + 4, originY + sheetPxH - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
+  const leftExt1 = new Konva.Line({ points: [originX - 24, originY, originX, originY], stroke: palette.extStroke, strokeWidth: 1 });
+  const leftExt2 = new Konva.Line({ points: [originX - 24, originY + sheetPxH, originX, originY + sheetPxH], stroke: palette.extStroke, strokeWidth: 1 });
+  const leftLine = new Konva.Line({ points: [leftDimX, originY, leftDimX, originY + sheetPxH], stroke: palette.accent, strokeWidth: 1 });
+  const leftTick1 = new Konva.Line({ points: [leftDimX - 4, originY + 4, leftDimX + 4, originY - 4], stroke: palette.accent, strokeWidth: 1.5 });
+  const leftTick2 = new Konva.Line({ points: [leftDimX - 4, originY + sheetPxH + 4, leftDimX + 4, originY + sheetPxH - 4], stroke: palette.accent, strokeWidth: 1.5 });
 
   const leftText = new Konva.Text({
     x: leftDimX - 22,
     y: originY + sheetPxH / 2 + 12,
     text: formatLayupDimension(totalW, useFeetInches, stateObj.precision),
     fontSize: 13,
-    fontFamily: 'Outfit',
+    fontFamily: palette.monoFont,
     fontStyle: 'bold',
-    fill: '#e2e8f0',
+    fill: palette.dimText,
     rotation: -90
   });
   layer.add(leftExt1, leftExt2, leftLine, leftTick1, leftTick2, leftText);
@@ -4526,7 +4793,7 @@ function renderLayupKonvaCanvas() {
   if (isVert) {
     cutLineShape = new Konva.Line({
       points: [0, 0, 0, sheetPxH],
-      stroke: '#38bdf8',
+      stroke: palette.accent,
       strokeWidth: 2,
       dash: [6, 4]
     });
@@ -4540,11 +4807,11 @@ function renderLayupKonvaCanvas() {
       y: -14,
       width: 24,
       height: 28,
-      fill: '#0284c7',
-      stroke: '#ffffff',
+      fill: palette.handleBg,
+      stroke: palette.handleStroke,
       strokeWidth: 1.5,
       cornerRadius: 6,
-      shadowColor: 'rgba(0,0,0,0.4)',
+      shadowColor: 'rgba(0,0,0,0.35)',
       shadowBlur: 5
     });
     const handleTxt = new Konva.Text({
@@ -4560,7 +4827,7 @@ function renderLayupKonvaCanvas() {
   } else {
     cutLineShape = new Konva.Line({
       points: [0, 0, sheetPxW, 0],
-      stroke: '#38bdf8',
+      stroke: palette.accent,
       strokeWidth: 2,
       dash: [6, 4]
     });
@@ -4574,11 +4841,11 @@ function renderLayupKonvaCanvas() {
       y: -12,
       width: 28,
       height: 24,
-      fill: '#0284c7',
-      stroke: '#ffffff',
+      fill: palette.handleBg,
+      stroke: palette.handleStroke,
       strokeWidth: 1.5,
       cornerRadius: 6,
-      shadowColor: 'rgba(0,0,0,0.4)',
+      shadowColor: 'rgba(0,0,0,0.35)',
       shadowBlur: 5
     });
     const handleTxt = new Konva.Text({
@@ -4627,17 +4894,17 @@ function renderLayupKonvaCanvas() {
   const splitDimX = originX + sheetPxW + 18;
 
   if (isVert) {
-    d1Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1 });
-    d1Tick1 = new Konva.Line({ points: [originX - 4, splitDimY + 4, originX + 4, splitDimY - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
-    d1Tick2 = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1.5 });
+    d1Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1 });
+    d1Tick1 = new Konva.Line({ points: [originX - 4, splitDimY + 4, originX + 4, splitDimY - 4], stroke: palette.accent, strokeWidth: 1.5 });
+    d1Tick2 = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1.5 });
     
     d1Badge = new Konva.Group();
-    d1Bg = new Konva.Rect({ x: -40, y: -10, width: 80, height: 20, fill: '#0f172a', stroke: '#38bdf8', strokeWidth: 1, cornerRadius: 4 });
-    d1Txt = new Konva.Text({ x: -40, y: -5, width: 80, text: '', fontSize: 11, fontFamily: 'Outfit', fontStyle: 'bold', fill: '#38bdf8', align: 'center' });
+    d1Bg = new Konva.Rect({ x: -40, y: -10, width: 80, height: 20, fill: palette.badgeBg, stroke: palette.accent, strokeWidth: 1, cornerRadius: 5 });
+    d1Txt = new Konva.Text({ x: -40, y: -5, width: 80, text: '', fontSize: 11, fontFamily: palette.monoFont, fontStyle: 'bold', fill: palette.badgeText, align: 'center' });
     d1Badge.add(d1Bg, d1Txt);
 
-    d1Badge.on('mouseover', () => { d1Bg.fill('#0284c7'); d1Txt.fill('#ffffff'); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
-    d1Badge.on('mouseout', () => { d1Bg.fill('#0f172a'); d1Txt.fill('#38bdf8'); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
+    d1Badge.on('mouseover', () => { d1Bg.fill(palette.badgeHoverBg); d1Txt.fill(palette.badgeHoverText); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
+    d1Badge.on('mouseout', () => { d1Bg.fill(palette.badgeBg); d1Txt.fill(palette.badgeText); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
     d1Badge.on('click tap', () => {
       const defaultStr = formatLayupDimension(stateObj.splitPos, false, stateObj.precision).replace(/"/g, '');
       const val = prompt(`Enter exact length for left laminate (e.g. 45-5/8 or 45.625):`, defaultStr);
@@ -4652,17 +4919,17 @@ function renderLayupKonvaCanvas() {
       }
     });
 
-    d2Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1 });
-    d2Tick1 = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1.5 });
-    d2Tick2 = new Konva.Line({ points: [originX + sheetPxW - 4, splitDimY + 4, originX + sheetPxW + 4, splitDimY - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
+    d2Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1 });
+    d2Tick1 = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1.5 });
+    d2Tick2 = new Konva.Line({ points: [originX + sheetPxW - 4, splitDimY + 4, originX + sheetPxW + 4, splitDimY - 4], stroke: palette.accent, strokeWidth: 1.5 });
 
     d2Badge = new Konva.Group();
-    d2Bg = new Konva.Rect({ x: -40, y: -10, width: 80, height: 20, fill: '#0f172a', stroke: '#38bdf8', strokeWidth: 1, cornerRadius: 4 });
-    d2Txt = new Konva.Text({ x: -40, y: -5, width: 80, text: '', fontSize: 11, fontFamily: 'Outfit', fontStyle: 'bold', fill: '#38bdf8', align: 'center' });
+    d2Bg = new Konva.Rect({ x: -40, y: -10, width: 80, height: 20, fill: palette.badgeBg, stroke: palette.accent, strokeWidth: 1, cornerRadius: 5 });
+    d2Txt = new Konva.Text({ x: -40, y: -5, width: 80, text: '', fontSize: 11, fontFamily: palette.monoFont, fontStyle: 'bold', fill: palette.badgeText, align: 'center' });
     d2Badge.add(d2Bg, d2Txt);
 
-    d2Badge.on('mouseover', () => { d2Bg.fill('#0284c7'); d2Txt.fill('#ffffff'); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
-    d2Badge.on('mouseout', () => { d2Bg.fill('#0f172a'); d2Txt.fill('#38bdf8'); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
+    d2Badge.on('mouseover', () => { d2Bg.fill(palette.badgeHoverBg); d2Txt.fill(palette.badgeHoverText); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
+    d2Badge.on('mouseout', () => { d2Bg.fill(palette.badgeBg); d2Txt.fill(palette.badgeText); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
     d2Badge.on('click tap', () => {
       const curRight = totalL - stateObj.splitPos;
       const defaultStr = formatLayupDimension(curRight, false, stateObj.precision).replace(/"/g, '');
@@ -4680,17 +4947,17 @@ function renderLayupKonvaCanvas() {
 
     layer.add(d1Line, d1Tick1, d1Tick2, d1Badge, d2Line, d2Tick1, d2Tick2, d2Badge);
   } else {
-    d1Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1 });
-    d1Tick1 = new Konva.Line({ points: [splitDimX - 4, originY + 4, splitDimX + 4, originY - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
-    d1Tick2 = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1.5 });
+    d1Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1 });
+    d1Tick1 = new Konva.Line({ points: [splitDimX - 4, originY + 4, splitDimX + 4, originY - 4], stroke: palette.accent, strokeWidth: 1.5 });
+    d1Tick2 = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1.5 });
 
     d1Badge = new Konva.Group();
-    d1Bg = new Konva.Rect({ x: 4, y: -10, width: 78, height: 20, fill: '#0f172a', stroke: '#38bdf8', strokeWidth: 1, cornerRadius: 4 });
-    d1Txt = new Konva.Text({ x: 4, y: -5, width: 78, text: '', fontSize: 11, fontFamily: 'Outfit', fontStyle: 'bold', fill: '#38bdf8', align: 'center' });
+    d1Bg = new Konva.Rect({ x: 4, y: -10, width: 78, height: 20, fill: palette.badgeBg, stroke: palette.accent, strokeWidth: 1, cornerRadius: 5 });
+    d1Txt = new Konva.Text({ x: 4, y: -5, width: 78, text: '', fontSize: 11, fontFamily: palette.monoFont, fontStyle: 'bold', fill: palette.badgeText, align: 'center' });
     d1Badge.add(d1Bg, d1Txt);
 
-    d1Badge.on('mouseover', () => { d1Bg.fill('#0284c7'); d1Txt.fill('#ffffff'); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
-    d1Badge.on('mouseout', () => { d1Bg.fill('#0f172a'); d1Txt.fill('#38bdf8'); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
+    d1Badge.on('mouseover', () => { d1Bg.fill(palette.badgeHoverBg); d1Txt.fill(palette.badgeHoverText); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
+    d1Badge.on('mouseout', () => { d1Bg.fill(palette.badgeBg); d1Txt.fill(palette.badgeText); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
     d1Badge.on('click tap', () => {
       const defaultStr = formatLayupDimension(stateObj.splitPos, false, stateObj.precision).replace(/"/g, '');
       const val = prompt(`Enter exact width for top laminate (e.g. 24-1/2 or 24.5):`, defaultStr);
@@ -4705,17 +4972,17 @@ function renderLayupKonvaCanvas() {
       }
     });
 
-    d2Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1 });
-    d2Tick1 = new Konva.Line({ points: [0, 0, 0, 0], stroke: '#38bdf8', strokeWidth: 1.5 });
-    d2Tick2 = new Konva.Line({ points: [splitDimX - 4, originY + sheetPxH + 4, splitDimX + 4, originY + sheetPxH - 4], stroke: '#38bdf8', strokeWidth: 1.5 });
+    d2Line = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1 });
+    d2Tick1 = new Konva.Line({ points: [0, 0, 0, 0], stroke: palette.accent, strokeWidth: 1.5 });
+    d2Tick2 = new Konva.Line({ points: [splitDimX - 4, originY + sheetPxH + 4, splitDimX + 4, originY + sheetPxH - 4], stroke: palette.accent, strokeWidth: 1.5 });
 
     d2Badge = new Konva.Group();
-    d2Bg = new Konva.Rect({ x: 4, y: -10, width: 78, height: 20, fill: '#0f172a', stroke: '#38bdf8', strokeWidth: 1, cornerRadius: 4 });
-    d2Txt = new Konva.Text({ x: 4, y: -5, width: 78, text: '', fontSize: 11, fontFamily: 'Outfit', fontStyle: 'bold', fill: '#38bdf8', align: 'center' });
+    d2Bg = new Konva.Rect({ x: 4, y: -10, width: 78, height: 20, fill: palette.badgeBg, stroke: palette.accent, strokeWidth: 1, cornerRadius: 5 });
+    d2Txt = new Konva.Text({ x: 4, y: -5, width: 78, text: '', fontSize: 11, fontFamily: palette.monoFont, fontStyle: 'bold', fill: palette.badgeText, align: 'center' });
     d2Badge.add(d2Bg, d2Txt);
 
-    d2Badge.on('mouseover', () => { d2Bg.fill('#0284c7'); d2Txt.fill('#ffffff'); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
-    d2Badge.on('mouseout', () => { d2Bg.fill('#0f172a'); d2Txt.fill('#38bdf8'); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
+    d2Badge.on('mouseover', () => { d2Bg.fill(palette.badgeHoverBg); d2Txt.fill(palette.badgeHoverText); layupKonvaStage.container().style.cursor = 'pointer'; layer.batchDraw(); });
+    d2Badge.on('mouseout', () => { d2Bg.fill(palette.badgeBg); d2Txt.fill(palette.badgeText); layupKonvaStage.container().style.cursor = 'default'; layer.batchDraw(); });
     d2Badge.on('click tap', () => {
       const curBottom = totalW - stateObj.splitPos;
       const defaultStr = formatLayupDimension(curBottom, false, stateObj.precision).replace(/"/g, '');
@@ -4735,10 +5002,10 @@ function renderLayupKonvaCanvas() {
   }
 
   // 6b. Leader Line Shapes for Small Space Halves
-  const leader1Dot = new Konva.Circle({ radius: 3, fill: '#38bdf8', listening: false, visible: false });
-  const leader1Line = new Konva.Line({ points: [0,0,0,0,0,0], stroke: '#38bdf8', strokeWidth: 1.5, listening: false, visible: false });
-  const leader2Dot = new Konva.Circle({ radius: 3, fill: '#38bdf8', listening: false, visible: false });
-  const leader2Line = new Konva.Line({ points: [0,0,0,0,0,0], stroke: '#38bdf8', strokeWidth: 1.5, listening: false, visible: false });
+  const leader1Dot = new Konva.Circle({ radius: 3, fill: palette.accent, listening: false, visible: false });
+  const leader1Line = new Konva.Line({ points: [0,0,0,0,0,0], stroke: palette.accent, strokeWidth: 1.5, listening: false, visible: false });
+  const leader2Dot = new Konva.Circle({ radius: 3, fill: palette.accent, listening: false, visible: false });
+  const leader2Line = new Konva.Line({ points: [0,0,0,0,0,0], stroke: palette.accent, strokeWidth: 1.5, listening: false, visible: false });
   layer.add(leader1Line, leader1Dot, leader2Line, leader2Dot);
 
   // 7. Dynamic Updater (mutates shape properties smoothly without destroying stage)
@@ -4901,6 +5168,32 @@ function initLayupWizardModalEvents() {
     });
   }
 
+  document.addEventListener('keydown', (e) => {
+    if (!modal || modal.classList.contains('hidden')) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeLayupModal();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = Array.from(
+        modal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+      ).filter(el => el.offsetParent !== null || el === document.activeElement);
+      if (focusables.length === 0) return;
+      const firstEl = focusables[0];
+      const lastEl = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === firstEl || !modal.contains(document.activeElement)) {
+          e.preventDefault();
+          lastEl.focus();
+        }
+      } else if (document.activeElement === lastEl || !modal.contains(document.activeElement)) {
+        e.preventDefault();
+        firstEl.focus();
+      }
+    }
+  });
+
   if (radioVert) {
     radioVert.addEventListener('change', () => {
       if (radioVert.checked && currentLayupState) {
@@ -4945,6 +5238,9 @@ function initLayupWizardModalEvents() {
       const mat = state.materials[currentLayupState.matKey];
       if (!mat || !mat.sheets || !mat.sheets[currentLayupState.sheetIdx]) return;
       const sheet = mat.sheets[currentLayupState.sheetIdx];
+      const savedMatKey = currentLayupState.matKey;
+      const savedSheetIdx = currentLayupState.sheetIdx;
+      const savedSheetNum = savedSheetIdx + 1;
 
       sheet.custom_layup = {
         splitOrientation: currentLayupState.splitOrientation,
@@ -4964,7 +5260,11 @@ function initLayupWizardModalEvents() {
       updateDatabasePreview();
       renderPullSheetReport();
       saveSessionCache();
-      showToast('Custom Lay-Up Saved', `Saved custom lay-up for ${mat.name} (Sheet ${currentLayupState.sheetIdx + 1}).`, 'success');
+      showToast('Custom Lay-Up Saved', `Saved custom lay-up for ${mat.name} (Sheet ${savedSheetNum}).`, 'success');
+      const rebuiltTrigger = Array.from(document.querySelectorAll('.btn-custom-layup')).find(
+        btn => btn.getAttribute('data-mat-key') === savedMatKey && btn.getAttribute('data-sheet-idx') === String(savedSheetIdx)
+      );
+      if (rebuiltTrigger) rebuiltTrigger.focus();
     });
   }
 
@@ -4974,6 +5274,9 @@ function initLayupWizardModalEvents() {
       const mat = state.materials[currentLayupState.matKey];
       if (!mat || !mat.sheets || !mat.sheets[currentLayupState.sheetIdx]) return;
       const sheet = mat.sheets[currentLayupState.sheetIdx];
+      const revertedMatKey = currentLayupState.matKey;
+      const revertedSheetIdx = currentLayupState.sheetIdx;
+      const revertedSheetNum = revertedSheetIdx + 1;
 
       delete sheet.custom_layup;
 
@@ -4982,7 +5285,11 @@ function initLayupWizardModalEvents() {
       updateDatabasePreview();
       renderPullSheetReport();
       saveSessionCache();
-      showToast('Lay-Up Reverted', `Reverted ${mat.name} (Sheet ${currentLayupState.sheetIdx + 1}) to original lay-up.`, 'info');
+      showToast('Lay-Up Reverted', `Reverted ${mat.name} (Sheet ${revertedSheetNum}) to original lay-up.`, 'info');
+      const rebuiltTrigger = Array.from(document.querySelectorAll('.btn-custom-layup')).find(
+        btn => btn.getAttribute('data-mat-key') === revertedMatKey && btn.getAttribute('data-sheet-idx') === String(revertedSheetIdx)
+      );
+      if (rebuiltTrigger) rebuiltTrigger.focus();
     });
   }
 }
