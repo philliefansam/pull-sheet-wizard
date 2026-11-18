@@ -1652,3 +1652,84 @@ input:disabled, select:disabled {
   background-color: rgba(255, 255, 255, 0.08);
   color: var(--text-secondary);
 }
+
+/* Modern Drag & Drop Folder Queue Zone */
+.folder-dropzone {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 20px;
+  margin-bottom: 12px;
+  background-color: var(--bg-sidebar);
+  border: 1.5px dashed var(--border-color);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: var(--transition-smooth);
+}
+
+.folder-dropzone:hover,
+.folder-dropzone:focus-visible {
+  border-color: var(--primary);
+  background-color: rgba(99, 102, 241, 0.06);
+  outline: none;
+}
+
+.folder-dropzone.drag-over,
+#folder-queue-area.drag-over #paths-list-container {
+  border-color: var(--primary);
+  background-color: rgba(99, 102, 241, 0.1);
+  box-shadow: 0 0 0 3px var(--primary-glow);
+}
+
+#folder-queue-area.drag-over #paths-list-container {
+  border: 1.5px dashed var(--primary);
+  border-radius: 10px;
+  padding: 8px;
+}
+
+.dropzone-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: rgba(99, 102, 241, 0.12);
+  color: var(--primary);
+  flex-shrink: 0;
+  transition: transform 0.2s ease;
+}
+
+.folder-dropzone:hover .dropzone-icon,
+.folder-dropzone.drag-over .dropzone-icon {
+  transform: scale(1.06);
+}
+
+.dropzone-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dropzone-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.dropzone-subtitle {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.folder-meta-chip {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}

@@ -346,8 +346,11 @@ function setupEventListeners() {
   document.getElementById('btn-select-folder').addEventListener('click', handleSelectFolder);
   document.getElementById('btn-generate-demo').addEventListener('click', handleGenerateDemo);
   document.getElementById('btn-export-sqlite').addEventListener('click', handleExportSqlite);
-  
-  // Pressing Enter in scan path input field triggers scan button click
+
+  // Interactive Dropzone & Drag-and-Drop Folder Queue
+  setupFolderDropzone();
+
+  // Pressing Enter in folder label field triggers scan button click
   const pathsContainer = document.getElementById('paths-list-container');
   if (pathsContainer) {
     pathsContainer.addEventListener('keydown', (e) => {
@@ -384,38 +387,6 @@ function setupEventListeners() {
   const btnToggleAllMaterials = document.getElementById('btn-toggle-all-materials');
   if (btnToggleAllMaterials) {
     btnToggleAllMaterials.addEventListener('click', toggleAllMaterialGroups);
-  }
-  
-  // Paste path row button
-  const btnAddPath = document.getElementById('btn-add-path-field');
-  if (btnAddPath) {
-    btnAddPath.addEventListener('click', () => {
-      addBlankPathRow();
-    });
-  }
-
-  // Bind initial path row events if present
-  const initialRow = document.querySelector('#paths-list-container .path-input-row');
-  if (initialRow) {
-    const input = initialRow.querySelector('.pasted-path-field');
-    const removeBtn = initialRow.querySelector('.btn-remove-path-field');
-    if (input) {
-      input.addEventListener('input', () => {
-        updateFolderListSummary();
-        saveSessionCache();
-      });
-    }
-    if (removeBtn) {
-      removeBtn.addEventListener('click', () => {
-        initialRow.remove();
-        const container = document.getElementById('paths-list-container');
-        if (container && container.children.length === 0) {
-          addBlankPathRow();
-        }
-        updateFolderListSummary();
-        saveSessionCache();
-      });
-    }
   }
   
   // Settings inputs
@@ -526,12 +497,12 @@ function handleResetProject() {
       dateProcessed: getLocalDateString()
     };
 
-    // 3. Reset target folder path inputs
+    // 3. Reset target folder queue back to empty dropzone
     const pathsContainer = document.getElementById('paths-list-container');
     if (pathsContainer) {
       pathsContainer.innerHTML = '';
-      addBlankPathRow();
     }
+    updateFolderListSummary();
 
     // 4. Reset Project Details metadata input fields
     const metaJob = document.getElementById('meta-job-number');
@@ -585,7 +556,11 @@ function handleResetProject() {
 // Offline demo dataset loader
 function loadOfflineDemoFiles() {
   state.pastedPath = "180577-1 Criteo Corp - Reception Desk";
-  document.querySelector('.pasted-path-field').value = state.pastedPath;
+  const pathsContainer = document.getElementById('paths-list-container');
+  if (pathsContainer) {
+    pathsContainer.innerHTML = '';
+    addRestoredFolderRow(state.pastedPath, 'Demo');
+  }
   state.files = [
     {
       name: "pull_sheet.txt",
@@ -643,7 +618,11 @@ async function handleGenerateDemo() {
       const res = await fetch(`${companionApiBase}/api/generate-demo`, { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        document.querySelector('.pasted-path-field').value = data.demoPath;
+        const pathsContainer = document.getElementById('paths-list-container');
+        if (pathsContainer) {
+          pathsContainer.innerHTML = '';
+          addRestoredFolderRow(data.demoPath, 'Demo');
+        }
         showToast('Demo Generated', `Demo project created at: ${data.demoPath}`, 'success');
         handleScan();
         return;
@@ -668,17 +647,26 @@ async function handleGenerateDemo() {
   `;
 }
 
-// Helper to update the folder count badge and Scan button text
+// Helper to update the folder count badge, dropzone visibility, and Scan button text
 function updateFolderListSummary() {
   const container = document.getElementById('paths-list-container');
+  const dropzone = document.getElementById('folder-dropzone');
   const localRows = container ? container.querySelectorAll('.local-folder-row') : [];
-  const unlinkedFields = container ? container.querySelectorAll('.path-input-row:not(.local-folder-row) .pasted-path-field') : [];
-  let pathCount = 0;
-  unlinkedFields.forEach(f => {
-    if (f.value.trim()) pathCount++;
+  const restoredRows = container ? container.querySelectorAll('.path-input-row:not(.local-folder-row)') : [];
+  let restoredCount = 0;
+  restoredRows.forEach(r => {
+    const f = r.querySelector('.pasted-path-field');
+    if (f && f.value.trim()) restoredCount++;
   });
-  const total = localRows.length + pathCount;
-  
+  const total = localRows.length + restoredCount;
+
+  if (container) {
+    container.classList.toggle('hidden', total === 0);
+  }
+  if (dropzone) {
+    dropzone.classList.toggle('hidden', total > 0);
+  }
+
   const badge = document.getElementById('folder-count-badge');
   if (badge) {
     if (total > 0) {
@@ -704,7 +692,7 @@ function getMachineBadgeHtml(machineHint) {
   } else if (machineHint === 'Holzher CNC' || (machineHint && machineHint.includes('Holzher'))) {
     return `<span class="folder-path-badge badge-holzher">Holzher CNC</span>`;
   }
-  return '';
+  return `<span class="folder-path-badge badge-default">Local Folder</span>`;
 }
 
 // Dynamically update the machine badge in a path row
@@ -738,46 +726,37 @@ function addLocalFolderRow(dirEntry) {
     dirEntry.fullPath = dirEntry.name;
   }
 
-  // If there is only one empty row not yet linked to a directory, reuse it
-  const existingRows = container.querySelectorAll('.path-input-row');
-  let targetRow = null;
-  if (existingRows.length === 1 && !existingRows[0].dataset.dirId) {
-    const input = existingRows[0].querySelector('.pasted-path-field');
-    if (input && !input.value.trim()) {
-      targetRow = existingRows[0];
-    }
-  }
-
-  const row = targetRow || document.createElement('div');
+  const row = document.createElement('div');
   row.className = 'path-input-row local-folder-row';
   row.dataset.dirId = dirEntry.id;
 
   const badgeHtml = getMachineBadgeHtml(dirEntry.machineHint);
+  const countChip = (typeof dirEntry.fileCount === 'number' && dirEntry.fileCount > 0)
+    ? `<span class="folder-meta-chip">${dirEntry.fileCount}${dirEntry.fileCount >= 80 ? '+' : ''} files</span>`
+    : `<span class="folder-meta-chip">Ready</span>`;
 
   row.innerHTML = `
     <div class="folder-path-input-wrapper">
-      <div class="folder-path-icon" title="Local Folder">
+      <div class="folder-path-icon" title="Selected Local Folder">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
       </div>
       ${badgeHtml}
-      <input type="text" class="pasted-path-field folder-path-field" placeholder="e.g. Z:\\Homag CNC\\Empire Office\\180577-1 Criteo Corp - Reception Desk" value="${dirEntry.fullPath}">
+      <input type="text" class="pasted-path-field folder-path-field" title="Folder display name (click to edit label)" value="${dirEntry.fullPath}">
+      ${countChip}
     </div>
     <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this folder">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
     </button>
   `;
 
-  if (!targetRow) {
-    container.appendChild(row);
-  }
+  container.appendChild(row);
 
-  // Bind input editing
+  // Bind input editing (updates label and optional machine hint)
   const inputEl = row.querySelector('.pasted-path-field');
   inputEl.addEventListener('input', (e) => {
     const val = e.target.value.trim();
     dirEntry.fullPath = val;
 
-    // Auto-detect machine from edited path if keyword is present
     const lower = val.toLowerCase();
     let detectedFromPath = null;
     if (lower.includes('homag')) {
@@ -807,9 +786,6 @@ function addLocalFolderRow(dirEntry) {
     } else {
       state.directoryHandle = null;
       state.pastedPath = '';
-      if (container.children.length === 0) {
-        addBlankPathRow();
-      }
     }
     updateFolderListSummary();
     saveSessionCache();
@@ -822,22 +798,23 @@ if (typeof window !== 'undefined') {
   window.addLocalFolderRow = addLocalFolderRow;
 }
 
-// Add a blank path input row
-function addBlankPathRow(val = '') {
+// Add a non-handle display row for Demo, Session Restore, or Imported JSON Jobs
+function addRestoredFolderRow(label = '', badgeLabel = 'Saved') {
   const container = document.getElementById('paths-list-container');
-  if (!container) return;
+  if (!container || !label) return;
 
   const row = document.createElement('div');
   row.className = 'path-input-row';
 
   row.innerHTML = `
     <div class="folder-path-input-wrapper">
-      <div class="folder-path-icon" title="Project Path">
+      <div class="folder-path-icon" title="${badgeLabel} Folder">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
       </div>
-      <input type="text" class="pasted-path-field folder-path-field" placeholder="e.g. Z:\\Homag CNC\\Empire Office\\180577-1 Criteo Corp - Reception Desk" value="${val}">
+      <span class="folder-path-badge badge-default">${badgeLabel}</span>
+      <input type="text" class="pasted-path-field folder-path-field" value="${label}">
     </div>
-    <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this row">
+    <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: 44px;" title="Remove this folder">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
     </button>
   `;
@@ -851,20 +828,110 @@ function addBlankPathRow(val = '') {
 
   row.querySelector('.btn-remove-path-field').addEventListener('click', () => {
     row.remove();
-    if (container.children.length === 0) {
-      addBlankPathRow();
-    }
     updateFolderListSummary();
     saveSessionCache();
   });
 
   updateFolderListSummary();
 }
-if (typeof window !== 'undefined') {
-  window.addLocalFolderRow = addLocalFolderRow;
+
+// Wire interactive dropzone click & Explorer drag-and-drop
+function setupFolderDropzone() {
+  const dropzone = document.getElementById('folder-dropzone');
+  const queueArea = document.getElementById('folder-queue-area');
+
+  if (dropzone) {
+    dropzone.addEventListener('click', handleSelectFolder);
+    dropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleSelectFolder();
+      }
+    });
+  }
+
+  if (!queueArea) return;
+
+  let dragDepth = 0;
+
+  queueArea.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    if (dropzone) dropzone.classList.add('drag-over');
+    queueArea.classList.add('drag-over');
+  });
+
+  queueArea.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  });
+
+  queueArea.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      if (dropzone) dropzone.classList.remove('drag-over');
+      queueArea.classList.remove('drag-over');
+    }
+  });
+
+  queueArea.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    if (dropzone) dropzone.classList.remove('drag-over');
+    queueArea.classList.remove('drag-over');
+
+    const items = e.dataTransfer && e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+    const dirHandles = [];
+    let skippedFiles = 0;
+
+    for (const item of items) {
+      if (item.kind === 'file' && typeof item.getAsFileSystemHandle === 'function') {
+        try {
+          const handle = await item.getAsFileSystemHandle();
+          if (handle && handle.kind === 'directory') {
+            dirHandles.push(handle);
+          } else if (handle) {
+            skippedFiles++;
+          }
+        } catch (err) {
+          console.warn('Could not read dropped handle:', err);
+        }
+      }
+    }
+
+    if (dirHandles.length === 0) {
+      showToast(
+        'Drop Folders Only',
+        skippedFiles > 0
+          ? 'Please drop project folders (not individual files), or click "Select / Add Local Folder".'
+          : 'Drag & drop is not supported for this item. Please click "Select / Add Local Folder".',
+        'warning'
+      );
+      return;
+    }
+
+    let addedCount = 0;
+    let dupCount = 0;
+    for (const handle of dirHandles) {
+      const res = await addDirectoryHandle(handle, { silentToast: dirHandles.length > 1 });
+      if (res.added) addedCount++;
+      else if (res.duplicate) dupCount++;
+    }
+
+    if (dirHandles.length > 1 && addedCount > 0) {
+      showToast(
+        'Folders Added',
+        `Added ${addedCount} ${addedCount === 1 ? 'folder' : 'folders'}${dupCount > 0 ? ` (${dupCount} already queued)` : ''}. Click "Scan Folders" to process.`,
+        'success'
+      );
+    } else if (addedCount === 0 && dupCount > 0) {
+      showToast('Already Added', 'Dropped folders are already in your selected folders list.', 'info');
+    }
+  });
 }
 
-// Handle Directory Scanning across ALL selected folders and paths
+// Handle Directory Scanning across ALL selected local folders
 async function handleScan() {
   const container = document.getElementById('paths-list-container');
   const localRows = container ? container.querySelectorAll('.local-folder-row') : [];
@@ -880,7 +947,7 @@ async function handleScan() {
     }
   });
 
-  // 2. Gather all typed or pasted UNC paths
+  // 2. Gather any restored/server paths if companion server is running
   const pastedPaths = [];
   textFields.forEach(el => {
     const val = el.value.trim();
@@ -891,14 +958,13 @@ async function handleScan() {
     }
   });
 
-  const totalSources = handlesToScan.length + pastedPaths.length;
+  const totalSources = handlesToScan.length + (isServerConnected ? pastedPaths.length : 0);
   if (totalSources === 0) {
-    showToast('Input Required', 'Please select at least one local folder or paste a path.', 'warning');
-    return;
-  }
-
-  if (pastedPaths.length > 0 && !isServerConnected && handlesToScan.length === 0) {
-    showToast('Companion Server Offline', 'Cannot scan pasted paths without companion server. Please click "Select / Add Local Folder" to scan folders directly.', 'warning');
+    if (pastedPaths.length > 0 && !isServerConnected) {
+      showToast('Folder Re-selection Needed', 'Saved/demo folders cannot be re-scanned without re-selecting them. Click "Select / Add Local Folder" to grant folder access.', 'info');
+    } else {
+      showToast('No Folders Selected', 'Please select or drop at least one project folder first.', 'warning');
+    }
     return;
   }
 
@@ -1110,76 +1176,80 @@ if (typeof window !== 'undefined') {
   window.detectDirectoryType = detectDirectoryType;
 }
 
+// Shared helper to validate, inspect, and enqueue a FileSystemDirectoryHandle
+async function addDirectoryHandle(dirHandle, { silentToast = false } = {}) {
+  let alreadyExists = false;
+  for (const d of state.selectedDirectories) {
+    if (d.handle) {
+      if (typeof dirHandle.isSameEntry === 'function' && typeof d.handle.isSameEntry === 'function') {
+        try {
+          if (await dirHandle.isSameEntry(d.handle)) {
+            alreadyExists = true;
+            break;
+          }
+        } catch (e) {
+          // isSameEntry error fallback
+        }
+      } else if (d.handle === dirHandle) {
+        alreadyExists = true;
+        break;
+      }
+    }
+  }
+
+  if (alreadyExists) {
+    if (!silentToast) {
+      showToast('Already Added', 'This specific folder is already in your selected folders list.', 'info');
+    }
+    return { added: false, duplicate: true };
+  }
+
+  const inspection = await detectDirectoryType(dirHandle);
+  const fullPath = dirHandle.name;
+
+  const dirEntry = {
+    id: 'dir_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+    name: dirHandle.name,
+    fullPath: fullPath,
+    machineHint: inspection.detectedType || null,
+    fileCount: inspection.fileCount || 0,
+    handle: dirHandle
+  };
+
+  state.selectedDirectories.push(dirEntry);
+  state.directoryHandle = state.selectedDirectories[0].handle;
+  state.pastedPath = fullPath;
+
+  addLocalFolderRow(dirEntry);
+
+  if (!state.metadata.jobNumber) {
+    prefillMetadata();
+  }
+
+  if (!silentToast) {
+    const typeLabel = dirEntry.machineHint ? ` (${dirEntry.machineHint})` : '';
+    showToast(
+      'Folder Added',
+      `"${dirHandle.name}"${typeLabel} added to list. You can add another folder or click "Scan Folders" to process.`,
+      'success'
+    );
+  }
+  saveSessionCache();
+  return { added: true, dirEntry };
+}
+
 // Handle Native Folder Selection: adds a folder to list WITHOUT instantly scanning
 async function handleSelectFolder() {
   if (typeof window.showDirectoryPicker === 'undefined') {
     showToast('Not Supported', 'Your browser does not support native folder selection. Please use Chrome or Edge.', 'warning');
     return;
   }
-  
+
   try {
     const dirHandle = await window.showDirectoryPicker({
       mode: 'readwrite'
     });
-
-    // Check if the exact same folder was already added using isSameEntry when available
-    let alreadyExists = false;
-    for (const d of state.selectedDirectories) {
-      if (d.handle) {
-        if (typeof dirHandle.isSameEntry === 'function' && typeof d.handle.isSameEntry === 'function') {
-          try {
-            if (await dirHandle.isSameEntry(d.handle)) {
-              alreadyExists = true;
-              break;
-            }
-          } catch (e) {
-            // isSameEntry error fallback
-          }
-        } else if (d.handle === dirHandle) {
-          alreadyExists = true;
-          break;
-        }
-      }
-    }
-
-    if (alreadyExists) {
-      showToast('Already Added', `This specific folder is already in your selected folders list.`, 'info');
-      return;
-    }
-
-    // Inspect folder to detect machine type (Homag CNC vs Beam Saw vs Holzher)
-    const inspection = await detectDirectoryType(dirHandle);
-
-    const fullPath = dirHandle.name;
-
-    const dirEntry = {
-      id: 'dir_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
-      name: dirHandle.name,
-      fullPath: fullPath,
-      machineHint: inspection.detectedType || null,
-      handle: dirHandle
-    };
-
-    state.selectedDirectories.push(dirEntry);
-    state.directoryHandle = state.selectedDirectories[0].handle;
-    state.pastedPath = fullPath;
-
-    // Add to UI without scanning immediately
-    addLocalFolderRow(dirEntry);
-
-    // Prefill metadata candidate from first folder if empty
-    if (!state.metadata.jobNumber) {
-      prefillMetadata();
-    }
-
-    const typeLabel = dirEntry.machineHint ? ` (${dirEntry.machineHint})` : '';
-    showToast(
-      'Folder Added', 
-      `"${dirHandle.name}"${typeLabel} added to list. You can add another folder or click "Scan Folders" to process.`, 
-      'success'
-    );
-    saveSessionCache();
-
+    await addDirectoryHandle(dirHandle);
   } catch (e) {
     if (e.name !== 'AbortError') {
       console.error('Folder selection error:', e);
@@ -2401,6 +2471,13 @@ async function handleExportSqlite() {
     const binaryArray = db.export();
     
     if (state.directoryHandle) {
+      // Ensure write permission (important if folder was dragged & dropped)
+      if (typeof state.directoryHandle.requestPermission === 'function') {
+        const perm = await state.directoryHandle.requestPermission({ mode: 'readwrite' });
+        if (perm !== 'granted') {
+          throw new Error('Write permission denied for selected directory.');
+        }
+      }
       // Write database directly to local folder via File System Access API
       const fileHandle = await state.directoryHandle.getFileHandle('project_data.db', { create: true });
       const writable = await fileHandle.createWritable();
@@ -3452,7 +3529,7 @@ function restoreSessionCache() {
       if (container) {
         container.innerHTML = '';
         cacheData.pastedPathsList.forEach(pathVal => {
-          addBlankPathRow(pathVal);
+          addRestoredFolderRow(pathVal, 'Saved');
         });
       }
     }
@@ -3563,6 +3640,9 @@ async function handleSaveJob() {
   // 1. If browser File System Access API directory handle is active, save directly to project folder
   if (state.directoryHandle && state.directoryHandle.getFileHandle) {
     try {
+      if (typeof state.directoryHandle.requestPermission === 'function') {
+        await state.directoryHandle.requestPermission({ mode: 'readwrite' });
+      }
       const fileHandle = await state.directoryHandle.getFileHandle(fileName, { create: true });
       const writable = await fileHandle.createWritable();
       await writable.write(JSON.stringify(jobPayload, null, 2));
@@ -3688,7 +3768,7 @@ function applyImportedJobData(jobData, fileName = '') {
     if (document.getElementById('settings-offcut')) document.getElementById('settings-offcut').value = state.settings.minOffcutDim;
   }
 
-  // 3. Restore scan path fields
+  // 3. Restore queued folder labels cleanly
   const pathsList = (jobData.pastedPathsList && Array.isArray(jobData.pastedPathsList) && jobData.pastedPathsList.length > 0)
     ? jobData.pastedPathsList
     : (jobData.pastedPath ? [jobData.pastedPath] : []);
@@ -3698,48 +3778,12 @@ function applyImportedJobData(jobData, fileName = '') {
     const container = document.getElementById('paths-list-container');
     if (container) {
       container.innerHTML = '';
-      pathsList.forEach((pathVal, idx) => {
-        const row = document.createElement('div');
-        row.className = 'path-input-row';
-        row.style.display = 'flex';
-        row.style.gap = '8px';
-        row.style.alignItems = 'center';
-        row.innerHTML = `
-          <input type="text" class="pasted-path-field" placeholder="e.g. Z:\\Homag CNC\\Empire Office\\180577-1 Criteo Corp - Reception Desk" style="flex: 1;" value="${pathVal}">
-          ${idx === 0 ? `
-            <button id="btn-add-path-field" class="btn btn-secondary" style="padding: 10px 14px; font-weight: bold; height: auto;" title="Add another folder path">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
-            </button>
-          ` : `
-            <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: auto;" title="Remove this path">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
-          `}
-        `;
-        container.appendChild(row);
-        if (idx === 0) {
-          row.querySelector('#btn-add-path-field').addEventListener('click', () => {
-            const newRow = document.createElement('div');
-            newRow.className = 'path-input-row';
-            newRow.style.display = 'flex';
-            newRow.style.gap = '8px';
-            newRow.style.alignItems = 'center';
-            newRow.innerHTML = `
-              <input type="text" class="pasted-path-field" placeholder="e.g. Z:\\Homag CNC\\Empire Office\\180577-1 Criteo Corp - Reception Desk" style="flex: 1;">
-              <button class="btn btn-secondary btn-remove-path-field" style="padding: 10px 14px; font-weight: bold; height: auto;" title="Remove this path">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-              </button>
-            `;
-            container.appendChild(newRow);
-            newRow.querySelector('.btn-remove-path-field').addEventListener('click', () => { newRow.remove(); saveSessionCache(); });
-            saveSessionCache();
-          });
-        } else {
-          row.querySelector('.btn-remove-path-field').addEventListener('click', () => { row.remove(); saveSessionCache(); });
-        }
+      pathsList.forEach(pathVal => {
+        addRestoredFolderRow(pathVal, 'Imported');
       });
     }
   }
+  updateFolderListSummary();
 
   // 4. Restore files & materials
   if (jobData.files && Array.isArray(jobData.files)) {
