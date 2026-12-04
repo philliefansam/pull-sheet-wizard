@@ -2,6 +2,154 @@ import initSqlJs from './sql-wasm.js';
 import logoUrl from './assets/logo.png';
 import './konva.min.js';
 import { getSqlWasmBinary } from './sqlWasmBinary.js';
+import { parseMPRGeometry, parseMPRDrawing } from './mprParser.js';
+import { parseCPOUTGeometry, parseCPOUTDrawing, isBeamsawFilename, isBinaryBuffer } from './cpoutParser.js';
+import { createSheetGeometryGroup, renderSheetPreviewStage, getSheetKonvaPalette } from './sheetKonvaRenderer.js';
+
+const utf8Decoder = new TextDecoder('utf-8');
+
+function createFileParseCache(parseFn, fallbackFn) {
+  const cache = new WeakMap();
+  return (file) => {
+    if (!file || typeof file.content !== 'string') {
+      return fallbackFn();
+    }
+    const cached = cache.get(file);
+    if (cached && cached.content === file.content) {
+      return cached.value;
+    }
+    const value = parseFn(file.content);
+    cache.set(file, { content: file.content, value });
+    return value;
+  };
+}
+
+const getCachedMPRGeometry = createFileParseCache(parseMPRGeometry, () => parseMPRGeometry(''));
+const getCachedCPOUTGeometry = createFileParseCache(parseCPOUTGeometry, () => parseCPOUTGeometry(''));
+const getCachedMPRDrawingForFile = createFileParseCache(parseMPRDrawing, () => null);
+const getCachedCPOUTDrawingForFile = createFileParseCache(parseCPOUTDrawing, () => null);
+
+function classifyProjectFile(fileName) {
+  const base = String(fileName || '').split(/[\\/]/).pop().trim().toLowerCase();
+  if (!base) return 'ignore';
+  if (isBeamsawFilename(base)) return 'cpout';
+  const ext = base.includes('.') ? base.split('.').pop() : '';
+  if (ext === 'mpr') return 'mpr';
+  if (ext === 'hop') return 'hop';
+  if (ext === 'txt' || ext === 'pull') return 'pull';
+  return 'ignore';
+}
+
+function isReintroCNCFile(fileName) {
+  const kind = classifyProjectFile(fileName);
+  if (kind !== 'mpr' && kind !== 'hop') return false;
+  const base = String(fileName || '').split(/[\\/]/).pop().trim();
+  return base.charAt(0) === 'r';
+}
+
+function getFileTypeBadgeLabel(fileName) {
+  const base = String(fileName || '').split(/[\\/]/).pop().trim().toLowerCase();
+  const ext = base.includes('.') ? base.split('.').pop() : '';
+  const kind = classifyProjectFile(base);
+  if (kind === 'cpout') return 'CPOUT';
+  if (kind === 'mpr') return 'MPR';
+  if (kind === 'hop') return 'HOP';
+  if (kind === 'pull') return (ext || 'TXT').toUpperCase();
+  return (ext || 'FILE').toUpperCase();
+}
+
+function findSheetSourceFile(mat, sheet) {
+  if (!sheet) return null;
+  const pools = [];
+  if (mat && Array.isArray(mat.files)) pools.push(mat.files);
+  if (Array.isArray(state.files)) pools.push(state.files);
+
+  const relTarget = sheet.sourceRelativePath;
+  const rawName = String(sheet.fileName || '');
+  const sheetSuffixMatch = rawName.match(/^(.*?)\s*\(Sheet\s+(\d+)\/\d+\)$/i);
+  const baseFileName = sheetSuffixMatch ? sheetSuffixMatch[1].trim() : rawName;
+  const parsedSheetIdx = sheetSuffixMatch ? Math.max(0, parseInt(sheetSuffixMatch[2], 10) - 1) : 0;
+  const sheetIndex = Number.isInteger(sheet.sourceSheetIndex) ? sheet.sourceSheetIndex : parsedSheetIdx;
+
+  const isPreviewableCandidate = (f) => {
+    if (!f || !f.name) return null;
+    const kind = classifyProjectFile(f.name);
+    if (kind === 'mpr' && !isReintroCNCFile(f.name)) return kind;
+    if (kind === 'cpout' && !f.isInvalid) return kind;
+    return null;
+  };
+
+  for (let p = 0; p < pools.length; p++) {
+    const list = pools[p];
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      const kind = isPreviewableCandidate(f);
+      if (!kind) continue;
+      if (relTarget && f.relativePath === relTarget) return { file: f, kind, sheetIndex };
+      if (!relTarget && baseFileName && f.name === baseFileName) return { file: f, kind, sheetIndex };
+    }
+  }
+  if (relTarget && baseFileName) {
+    for (let p = 0; p < pools.length; p++) {
+      const list = pools[p];
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i];
+        const kind = isPreviewableCandidate(f);
+        if (!kind) continue;
+        if (f.name === baseFileName) return { file: f, kind, sheetIndex };
+      }
+    }
+  }
+  return null;
+}
+
+function hasSheetPreviewGeometry(mat, sheet) {
+  const src = findSheetSourceFile(mat, sheet);
+  if (!src) return false;
+  if (src.kind === 'mpr') return true;
+  if (src.kind === 'cpout') {
+    const geo = getCachedCPOUTGeometry(src.file);
+    return !!(geo && geo.valid && geo.sheets && geo.sheets[src.sheetIndex] && geo.sheets[src.sheetIndex].patternId);
+  }
+  return false;
+}
+
+function getCachedSheetDrawing(mat, sheet) {
+  const src = findSheetSourceFile(mat, sheet);
+  if (!src) return null;
+  if (src.kind === 'mpr') return getCachedMPRDrawingForFile(src.file);
+  if (src.kind === 'cpout') {
+    const drawn = getCachedCPOUTDrawingForFile(src.file);
+    return (drawn && drawn.sheetDrawings && drawn.sheetDrawings[src.sheetIndex]) || null;
+  }
+  return null;
+}
+
+async function yieldToMain() {
+  if (typeof scheduler !== 'undefined' && typeof scheduler.yield === 'function') {
+    return await scheduler.yield();
+  }
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+async function prewarmParserCaches(files) {
+  if (!Array.isArray(files) || files.length === 0) return;
+  let deadline = performance.now() + 50;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const name = file && file.name ? file.name : '';
+    const kind = classifyProjectFile(name);
+    if (kind === 'mpr' && !isReintroCNCFile(name)) {
+      getCachedMPRGeometry(file);
+    } else if (kind === 'cpout') {
+      getCachedCPOUTGeometry(file);
+    }
+    if (performance.now() >= deadline) {
+      await yieldToMain();
+      deadline = performance.now() + 50;
+    }
+  }
+}
 
 const state = {
   pastedPath: '',
@@ -27,8 +175,6 @@ if (typeof window !== 'undefined') {
   window.state = state;
 }
 
-const SHOP_CLEARANCE = 2.0;
-
 // Escape dynamic text before inserting into HTML/SVG templates
 function escapeHtml(value) {
   if (value === null || value === undefined) return '';
@@ -38,6 +184,121 @@ function escapeHtml(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+const PSW_PREFS_KEYS = {
+  overcut: 'psw_pref_overcut',
+  minOffcut: 'psw_pref_offcut',
+  operator: 'psw_pref_operator'
+};
+
+// Persist user-level preferences independently from active project data
+function saveUserPreferences() {
+  try {
+    localStorage.setItem(PSW_PREFS_KEYS.overcut, String(state.settings.overcutOverage));
+    localStorage.setItem(PSW_PREFS_KEYS.minOffcut, String(state.settings.minOffcutDim));
+    if (state.metadata && state.metadata.operatorName !== undefined) {
+      localStorage.setItem(PSW_PREFS_KEYS.operator, String(state.metadata.operatorName));
+    }
+  } catch (e) {
+    console.warn('Could not persist user preferences:', e);
+  }
+}
+
+function loadUserPreferences() {
+  try {
+    const savedOvercut = localStorage.getItem(PSW_PREFS_KEYS.overcut);
+    if (savedOvercut !== null) {
+      const parsed = parseFloat(savedOvercut);
+      if (!isNaN(parsed) && parsed >= 0) {
+        state.settings.overcutOverage = parsed;
+        const el = document.getElementById('settings-overcut');
+        if (el) el.value = parsed;
+      }
+    }
+
+    const savedOffcut = localStorage.getItem(PSW_PREFS_KEYS.minOffcut);
+    if (savedOffcut !== null) {
+      const parsed = parseFloat(savedOffcut);
+      if (!isNaN(parsed) && parsed >= 0) {
+        state.settings.minOffcutDim = parsed;
+        const el = document.getElementById('settings-offcut');
+        if (el) el.value = parsed;
+      }
+    }
+
+    const savedOperator = localStorage.getItem(PSW_PREFS_KEYS.operator);
+    if (savedOperator !== null && savedOperator.trim() !== '') {
+      state.metadata.operatorName = savedOperator;
+      const opEl = document.getElementById('meta-operator-name');
+      if (opEl) opEl.value = savedOperator;
+    }
+  } catch (e) {
+    console.warn('Could not load user preferences:', e);
+  }
+}
+
+function hasActiveProjectWork() {
+  return Boolean(
+    (state.files && state.files.length > 0) ||
+    (state.materials && Object.keys(state.materials).length > 0) ||
+    (state.metadata && ((state.metadata.jobNumber && state.metadata.jobNumber.trim()) || (state.metadata.projectName && state.metadata.projectName.trim())))
+  );
+}
+
+// Reusable Native <dialog> Confirmation Prompt (replaces blocking window.confirm)
+function showConfirmDialog({
+  title = 'Confirm Action',
+  message = 'Are you sure you want to continue?',
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  variant = 'danger'
+} = {}) {
+  const dialog = document.getElementById('confirm-dialog');
+  if (!dialog || typeof dialog.showModal !== 'function') {
+    return Promise.resolve(window.confirm(message));
+  }
+
+  const titleEl = document.getElementById('confirm-dialog-title');
+  const msgEl = document.getElementById('confirm-dialog-message');
+  const iconEl = document.getElementById('confirm-dialog-icon');
+  const cancelBtn = document.getElementById('btn-confirm-cancel');
+  const proceedBtn = document.getElementById('btn-confirm-proceed');
+
+  if (titleEl) titleEl.textContent = title;
+  if (msgEl) msgEl.textContent = message;
+  if (cancelBtn) cancelBtn.textContent = cancelLabel;
+  if (proceedBtn) {
+    proceedBtn.textContent = confirmLabel;
+    proceedBtn.className = `btn ${variant === 'primary' ? 'btn-primary' : 'btn-danger'}`;
+  }
+  if (iconEl) {
+    iconEl.className = `confirm-dialog-icon ${variant === 'primary' ? 'variant-primary' : 'variant-danger'}`;
+    iconEl.innerHTML = variant === 'primary'
+      ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>'
+      : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>';
+  }
+
+  return new Promise((resolve) => {
+    const handleCancel = (e) => {
+      if (e.target !== dialog) return;
+    };
+    const handleClose = () => {
+      dialog.removeEventListener('cancel', handleCancel);
+      const confirmed = dialog.returnValue === 'confirm';
+      dialog.returnValue = '';
+      resolve(confirmed);
+    };
+
+    dialog.addEventListener('cancel', handleCancel);
+    dialog.addEventListener('close', handleClose, { once: true });
+
+    dialog.returnValue = '';
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    if (cancelBtn) cancelBtn.focus();
+  });
 }
 
 // Format OS username into professional engineer display name (e.g. "shanni" -> "Shanni")
@@ -105,6 +366,11 @@ function initThemeController() {
     const systemIsDark = mq ? mq.matches : false;
     const effective = themeMode === 'system' ? (systemIsDark ? 'dark' : 'light') : themeMode;
     const root = document.documentElement;
+    root.style.colorScheme = effective;
+    const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+    if (metaColorScheme) {
+      metaColorScheme.setAttribute('content', themeMode === 'system' ? 'light dark' : effective);
+    }
     if (effective === 'dark') {
       root.classList.add('dark');
       root.setAttribute('data-theme', 'dark');
@@ -138,12 +404,21 @@ function initThemeController() {
     }
   };
 
+  let isPrinting = false;
+  window.addEventListener('beforeprint', () => {
+    isPrinting = true;
+  });
+
   applyTheme();
   if (mq && mq.addEventListener) {
     mq.addEventListener('change', () => {
-      if (themeMode === 'system') applyTheme();
+      if (!isPrinting && themeMode === 'system') applyTheme();
     });
   }
+  window.addEventListener('afterprint', () => {
+    isPrinting = false;
+    applyTheme();
+  });
 
   document.getElementById('btn-theme-toggle')?.addEventListener('click', () => {
     themeMode = themeMode === 'system' ? 'dark' : themeMode === 'dark' ? 'light' : 'system';
@@ -172,9 +447,20 @@ async function initApp() {
     const opInput = document.getElementById('meta-operator-name');
     if (opInput) opInput.value = defaultUser;
   }
+
+  // Load persisted user preferences (overcut, offcut, preferred operator)
+  loadUserPreferences();
   
   // Set up event listeners
   setupEventListeners();
+
+  // Warn before accidentally closing tab with unsaved project data
+  window.addEventListener('beforeunload', (e) => {
+    if (hasActiveProjectWork()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
 
   // Restore session cache if present
   restoreSessionCache();
@@ -199,8 +485,6 @@ let companionApiBase = '';
 
 // Check if backend server is responsive with cache-busting
 async function checkServerConnection(silent = false) {
-  const statusEl = document.getElementById('connection-status');
-
   const endpoints = (typeof window !== 'undefined' && window.location.protocol === 'file:')
     ? ['http://localhost:9994/api/status']
     : ['http://localhost:9994/api/status', '/api/status'];
@@ -209,14 +493,23 @@ async function checkServerConnection(silent = false) {
   let serverData = null;
 
   for (const ep of endpoints) {
+    let fallbackController = null;
+    let fallbackTimer = null;
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1200);
-      const res = await fetch(ep + '?_t=' + Date.now(), { 
+      const hasTimeout = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function';
+      let signal;
+      if (hasTimeout) {
+        signal = AbortSignal.timeout(1200);
+      } else {
+        fallbackController = new AbortController();
+        fallbackTimer = setTimeout(() => fallbackController.abort(), 1200);
+        signal = fallbackController.signal;
+      }
+      const res = await fetch(ep + '?_t=' + Date.now(), {
         cache: 'no-store',
-        signal: controller.signal
+        signal
       });
-      clearTimeout(timeoutId);
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
 
       if (res.ok) {
         serverData = await res.json();
@@ -225,6 +518,7 @@ async function checkServerConnection(silent = false) {
         break;
       }
     } catch (e) {
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
       // Continue to next endpoint
     }
   }
@@ -237,12 +531,6 @@ async function checkServerConnection(silent = false) {
         showToast('Server Connected', 'Backend companion server connection established.', 'success');
       }
     }
-    if (statusEl) {
-      statusEl.className = 'status-indicator online';
-      const textEl = statusEl.querySelector('.indicator-text');
-      if (textEl) textEl.textContent = 'Companion Server Connected';
-    }
-    
     if (serverData && serverData.username && !state.metadata.operatorName) {
       state.metadata.operatorName = formatUsernameAsEngineer(serverData.username);
       const opInput = document.getElementById('meta-operator-name');
@@ -252,11 +540,6 @@ async function checkServerConnection(silent = false) {
   } else {
     isServerConnected = false;
     companionApiBase = '';
-    if (statusEl) {
-      statusEl.className = 'status-indicator offline';
-      const textEl = statusEl.querySelector('.indicator-text');
-      if (textEl) textEl.textContent = 'Standalone Single-File Mode';
-    }
   }
 }
 
@@ -474,6 +757,8 @@ function setupEventListeners() {
   const fileImportInput = document.getElementById('file-import-job');
   if (btnImportJob && fileImportInput) {
     btnImportJob.addEventListener('click', handleImportJobClick);
+    fileImportInput.addEventListener('click', (e) => e.stopPropagation());
+    fileImportInput.addEventListener('cancel', (e) => e.stopPropagation());
     fileImportInput.addEventListener('change', handleImportJobFile);
   }
   
@@ -497,6 +782,7 @@ function setupEventListeners() {
         buildWizard();
         updateDatabasePreview();
       }
+      saveUserPreferences();
       saveSessionCache();
     }
   });
@@ -509,6 +795,7 @@ function setupEventListeners() {
         buildWizard();
         updateDatabasePreview();
       }
+      saveUserPreferences();
       saveSessionCache();
     }
   });
@@ -532,6 +819,7 @@ function setupEventListeners() {
   document.getElementById('meta-operator-name').addEventListener('input', e => {
     state.metadata.operatorName = e.target.value;
     updateDatabasePreview();
+    saveUserPreferences();
     saveSessionCache();
   });
   const metaDateInput = document.getElementById('meta-date-processed');
@@ -578,94 +866,101 @@ function setupEventListeners() {
     });
   });
 
-  // Initialize Lay-Up Wizard Modal event listeners
+  // Initialize Lay-Up Wizard & MPR Preview Modal event listeners
   initLayupWizardModalEvents();
+  initMPRPreviewModalEvents();
 }
 
 // Reset all project fields, state, and session cache to start a new project
-function handleResetProject() {
-  if (confirm('Are you sure you want to reset all fields and clear cached project data to start a new project?')) {
-    // 1. Clear session cache from sessionStorage/localStorage
-    sessionStorage.removeItem('ps_wizard_session_cache');
-    localStorage.removeItem('pull_sheet_wizard_session');
-    localStorage.removeItem('ps_wizard_recent_root');
+async function handleResetProject() {
+  const confirmed = await showConfirmDialog({
+    title: 'Reset Project Workspace?',
+    message: 'This will clear all scanned folders, job details, material cards, and cached project data to start a new project.',
+    confirmLabel: 'Reset Project',
+    variant: 'danger'
+  });
+  if (!confirmed) return;
 
-    // 2. Reset global state object
-    const savedOperator = state.metadata ? state.metadata.operatorName : '';
-    state.selectedDirectories = [];
-    state.directoryHandle = null;
-    state.files = [];
-    state.scannedFiles = [];
-    state.materials = {};
-    state.pastedPath = '';
-    state.metadata = {
-      jobNumber: '',
-      client: '',
-      projectName: '',
-      operatorName: savedOperator || '',
-      dateProcessed: getLocalDateString()
-    };
+  // 1. Clear project session cache (user preferences in PSW_PREFS_KEYS are preserved)
+  sessionStorage.removeItem('ps_wizard_session_cache');
+  localStorage.removeItem('pull_sheet_wizard_session');
+  localStorage.removeItem('ps_wizard_recent_root');
 
-    // 3. Reset target folder queue back to empty dropzone
-    const pathsContainer = document.getElementById('paths-list-container');
-    if (pathsContainer) {
-      pathsContainer.innerHTML = '';
-    }
-    updateFolderListSummary();
+  // 2. Reset global state object
+  const savedOperator = state.metadata ? state.metadata.operatorName : '';
+  state.selectedDirectories = [];
+  state.directoryHandle = null;
+  state.files = [];
+  state.scannedFiles = [];
+  state.materials = {};
+  state.pastedPath = '';
+  state.metadata = {
+    jobNumber: '',
+    client: '',
+    projectName: '',
+    operatorName: savedOperator || '',
+    dateProcessed: getLocalDateString()
+  };
 
-    // 4. Reset Project Details metadata input fields
-    const metaJob = document.getElementById('meta-job-number');
-    if (metaJob) metaJob.value = '';
-    const metaClient = document.getElementById('meta-client');
-    if (metaClient) metaClient.value = '';
-    const metaPrj = document.getElementById('meta-project-name');
-    if (metaPrj) metaPrj.value = '';
-    const metaOp = document.getElementById('meta-operator-name');
-    if (metaOp) metaOp.value = savedOperator || '';
-    const metaDate = document.getElementById('meta-date-processed');
-    if (metaDate) metaDate.value = state.metadata.dateProcessed;
-
-    // 5. Clear scan results & file tables
-    const detectedMaterials = document.getElementById('detected-materials');
-    if (detectedMaterials) detectedMaterials.innerHTML = '';
-    const discoveredFilesBody = document.getElementById('discovered-files-body');
-    if (discoveredFilesBody) discoveredFilesBody.innerHTML = '';
-    const scanResults = document.getElementById('scan-results');
-    if (scanResults) scanResults.classList.add('hidden');
-
-    // 6. Clear Lay-Up Wizard & Pull Sheet Report
-    const wizardSteps = document.getElementById('wizard-steps');
-    if (wizardSteps) wizardSteps.innerHTML = '';
-    const reportContainer = document.getElementById('pull-sheet-report-container');
-    if (reportContainer) reportContainer.innerHTML = '';
-
-    // 7. Clear SQLite Preview Tables
-    const dbMetadataRows = document.getElementById('db-metadata-rows');
-    if (dbMetadataRows) dbMetadataRows.innerHTML = '';
-    const dbSummaryRows = document.getElementById('db-summary-rows');
-    if (dbSummaryRows) dbSummaryRows.innerHTML = '';
-
-    // 8. Reset active navigation tab and section visibility
-    document.querySelectorAll('main > .content-body > section').forEach(sec => {
-      if (sec.id === 'section-scan') {
-        sec.classList.remove('hidden');
-      } else {
-        sec.classList.add('hidden');
-      }
-    });
-
-    document.querySelectorAll('.nav-item').forEach(i => {
-      i.classList.remove('active');
-      i.removeAttribute('aria-current');
-    });
-    const navDashboard = document.getElementById('nav-dashboard') || document.getElementById('nav-scan');
-    if (navDashboard) {
-      navDashboard.classList.add('active');
-      navDashboard.setAttribute('aria-current', 'page');
-    }
-
-    showToast('Project Reset', 'All cached data, paths, and material fields have been cleared.', 'info');
+  // 3. Reset target folder queue back to empty dropzone
+  const pathsContainer = document.getElementById('paths-list-container');
+  if (pathsContainer) {
+    pathsContainer.replaceChildren();
   }
+  updateFolderListSummary();
+
+  // 4. Reset Project Details metadata input fields
+  const metaJob = document.getElementById('meta-job-number');
+  if (metaJob) metaJob.value = '';
+  const metaClient = document.getElementById('meta-client');
+  if (metaClient) metaClient.value = '';
+  const metaPrj = document.getElementById('meta-project-name');
+  if (metaPrj) metaPrj.value = '';
+  const metaOp = document.getElementById('meta-operator-name');
+  if (metaOp) metaOp.value = savedOperator || '';
+  const metaDate = document.getElementById('meta-date-processed');
+  if (metaDate) metaDate.value = state.metadata.dateProcessed;
+
+  // 5. Clear scan results & file tables
+  const detectedMaterials = document.getElementById('detected-materials');
+  if (detectedMaterials) detectedMaterials.replaceChildren();
+  const discoveredFilesBody = document.getElementById('discovered-files-body');
+  if (discoveredFilesBody) discoveredFilesBody.replaceChildren();
+  const scanResults = document.getElementById('scan-results');
+  if (scanResults) scanResults.classList.add('hidden');
+
+  // 6. Clear Lay-Up Wizard & Pull Sheet Report
+  const wizardSteps = document.getElementById('wizard-steps');
+  if (wizardSteps) wizardSteps.replaceChildren();
+  const reportContainer = document.getElementById('pull-sheet-report-container');
+  if (reportContainer) reportContainer.replaceChildren();
+
+  // 7. Clear SQLite Preview Tables
+  const dbMetadataRows = document.getElementById('db-metadata-rows');
+  if (dbMetadataRows) dbMetadataRows.replaceChildren();
+  const dbSummaryRows = document.getElementById('db-summary-rows');
+  if (dbSummaryRows) dbSummaryRows.replaceChildren();
+
+  // 8. Reset active navigation tab and section visibility
+  document.querySelectorAll('main > .content-body > section').forEach(sec => {
+    if (sec.id === 'section-scan') {
+      sec.classList.remove('hidden');
+    } else {
+      sec.classList.add('hidden');
+    }
+  });
+
+  document.querySelectorAll('.nav-item').forEach(i => {
+    i.classList.remove('active');
+    i.removeAttribute('aria-current');
+  });
+  const navDashboard = document.getElementById('nav-dashboard');
+  if (navDashboard) {
+    navDashboard.classList.add('active');
+    navDashboard.setAttribute('aria-current', 'page');
+  }
+
+  showToast('Project Reset', 'All cached data, paths, and material fields have been cleared.', 'info');
 }
 
 // Offline demo dataset loader
@@ -673,7 +968,7 @@ function loadOfflineDemoFiles() {
   state.pastedPath = "180577-1 Criteo Corp - Reception Desk";
   const pathsContainer = document.getElementById('paths-list-container');
   if (pathsContainer) {
-    pathsContainer.innerHTML = '';
+    pathsContainer.replaceChildren();
     addRestoredFolderRow(state.pastedPath, 'Demo');
   }
   state.files = [
@@ -735,7 +1030,7 @@ async function handleGenerateDemo() {
         const data = await res.json();
         const pathsContainer = document.getElementById('paths-list-container');
         if (pathsContainer) {
-          pathsContainer.innerHTML = '';
+          pathsContainer.replaceChildren();
           addRestoredFolderRow(data.demoPath, 'Demo');
         }
         showToast('Demo Generated', `Demo project created at: ${data.demoPath}`, 'success');
@@ -1099,6 +1394,7 @@ async function handleScan() {
 
   try {
     state.files = [];
+    const seenFileKeys = new Set();
 
     // A. Read each selected local directory handle
     for (let i = 0; i < handlesToScan.length; i++) {
@@ -1117,7 +1413,8 @@ async function handleScan() {
         }
         // Unique per source directory handle + relativePath
         const uniqueKey = `${dirEntry.id}/${f.relativePath}`;
-        if (!state.files.some(existing => (existing._sourceKey || `${existing.sourceDirId || ''}/${existing.relativePath}`) === uniqueKey)) {
+        if (!seenFileKeys.has(uniqueKey)) {
+          seenFileKeys.add(uniqueKey);
           f._sourceKey = uniqueKey;
           state.files.push(f);
         }
@@ -1153,7 +1450,8 @@ async function handleScan() {
           data.files.forEach(f => {
             if (!f.scannedPath) f.scannedPath = currentScannedPath;
             const uniqueKey = `${f.scannedPath}/${f.relativePath}`;
-            if (!state.files.some(existing => `${existing.scannedPath || ''}/${existing.relativePath}` === uniqueKey)) {
+            if (!seenFileKeys.has(uniqueKey)) {
+              seenFileKeys.add(uniqueKey);
               state.files.push(f);
             }
           });
@@ -1172,6 +1470,9 @@ async function handleScan() {
 
     progressFill.style.width = '75%';
     progressText.textContent = 'Grouping materials by machine and layup types...';
+
+    // Pre-warm MPR and CPOUT geometry caches without blocking user interactions
+    await prewarmParserCaches(state.files);
 
     // Group files by material subfolder
     processScannedFiles();
@@ -1247,14 +1548,15 @@ async function detectDirectoryType(dirHandle) {
           await inspectDirRecursive(entry, depth + 1);
         } else if (entry.kind === 'file') {
           fileCount++;
-          const ext = nameLower.split('.').pop();
+          const ext = nameLower.includes('.') ? nameLower.split('.').pop() : '';
+          const kind = classifyProjectFile(entry.name);
 
-          // 1. Primary definitive machine extensions
-          if (ext === 'mpr') {
+          // 1. Primary definitive machine classifications
+          if (kind === 'mpr') {
             homagScore += 100;
-          } else if (nameLower.startsWith('cpout') || ext === 'cpout' || ext === 'cpl') {
+          } else if (kind === 'cpout') {
             beamSawScore += 100;
-          } else if (ext === 'hop') {
+          } else if (kind === 'hop') {
             holzherScore += 100;
           } else if (ext === 'saw' || ext === 'cut') {
             beamSawScore += 50;
@@ -1263,6 +1565,7 @@ async function detectDirectoryType(dirHandle) {
           // 2. Machine keywords in filenames (e.g. MSET - Homag QR.tld vs MSET - Beamsaw.tld)
           if (nameLower.includes('homag')) homagScore += 25;
           if (nameLower.includes('beam saw') || nameLower.includes('beamsaw') || nameLower.includes('cut 6120')) beamSawScore += 25;
+          if (nameLower.includes('cpout') && kind !== 'cpout') beamSawScore += 25;
           if (nameLower.includes('holzher') || nameLower.includes('dynestic')) holzherScore += 25;
 
           // 3. Program prefix conventions (RH = Homag, RY = Beam Saw, RF = Holzher)
@@ -1271,7 +1574,7 @@ async function detectDirectoryType(dirHandle) {
           if (/^rf[a-z0-9]/i.test(entry.name)) holzherScore += 20;
 
           // 4. Sample text content for ambiguous txt or pull files
-          if ((ext === 'txt' || ext === 'pull') && fileCount < 15) {
+          if (kind === 'pull' && fileCount < 15) {
             try {
               const f = await entry.getFile();
               const sample = await f.slice(0, 1024).text();
@@ -1392,15 +1695,26 @@ async function handleSelectFolder() {
 // Recursive directory reader helper for File System Access API
 async function readDirectoryRecursive(dirHandle, pathAccumulator = '') {
   let fileList = [];
+  let deadline = typeof performance !== 'undefined' ? performance.now() + 50 : Infinity;
   for await (const entry of dirHandle.values()) {
     const relativePath = pathAccumulator ? `${pathAccumulator}/${entry.name}` : entry.name;
     if (entry.kind === 'file') {
-      const nameLower = entry.name.toLowerCase();
-      const ext = nameLower.split('.').pop();
-      if (['mpr', 'hop', 'cpout', 'cpl', 'txt', 'pull'].includes(ext) || nameLower.includes('cpout')) {
+      const kind = classifyProjectFile(entry.name);
+      if (kind !== 'ignore') {
         try {
           const file = await entry.getFile();
-          const content = await file.text();
+          let content;
+          if (kind === 'cpout' || kind === 'pull') {
+            const buf = await file.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            if (isBinaryBuffer(bytes)) {
+              console.warn('Skipping binary file:', relativePath);
+              continue;
+            }
+            content = utf8Decoder.decode(bytes);
+          } else {
+            content = await file.text();
+          }
           fileList.push({
             name: entry.name,
             relativePath: relativePath,
@@ -1408,6 +1722,10 @@ async function readDirectoryRecursive(dirHandle, pathAccumulator = '') {
           });
         } catch (err) {
           console.warn('Skipping file due to read error:', relativePath, err);
+        }
+        if (typeof performance !== 'undefined' && performance.now() >= deadline) {
+          await yieldToMain();
+          deadline = performance.now() + 50;
         }
       }
     } else if (entry.kind === 'directory') {
@@ -1457,11 +1775,11 @@ function prefillMetadata() {
   }
 }
 
-// Helper to parse thickness in inches from material folder name (e.g. "1 1-8" -> 1.125, "3-4" -> 0.75, "15-16" -> 0.9375)
-function parseThicknessFromName(name) {
-  if (!name) return 0.75;
+// Helper to parse thickness in inches from material folder name (returns null when no thickness token matches)
+function tryParseThicknessFromName(name) {
+  if (!name) return null;
   const cleanName = name.trim();
-  
+
   const matchWholeFrac = cleanName.match(/^(\d+)[\s-]+(\d+)[-/](\d+)(?![a-zA-Z])/);
   if (matchWholeFrac) {
     const whole = parseFloat(matchWholeFrac[1]);
@@ -1469,28 +1787,37 @@ function parseThicknessFromName(name) {
     const den = parseFloat(matchWholeFrac[3]);
     if (den !== 0) return parseFloat((whole + (num / den)).toFixed(4));
   }
-  
+
   const matchFrac = cleanName.match(/^(\d+)[-/](\d+)(?![a-zA-Z])/);
   if (matchFrac) {
     const num = parseFloat(matchFrac[1]);
     const den = parseFloat(matchFrac[2]);
     if (den !== 0) return parseFloat((num / den).toFixed(4));
   }
-  
+
   const matchDec = cleanName.match(/^(\d+\.\d+)/);
   if (matchDec) {
     return parseFloat(matchDec[1]);
   }
-  
-  return 0.75;
+
+  return null;
 }
 
-// Helper to extract clean material subfolder name from relative path
-function extractMaterialName(relativePath, scannedPath, fileContent, fileName) {
-  if (fileContent && (fileName || '').toLowerCase().includes('cpout')) {
-    const matchInv2 = fileContent.match(/INV2\s*,\s*([^,\r\n]+)/i);
-    if (matchInv2 && matchInv2[1].trim()) {
-      const matStr = matchInv2[1].replace(/\(.*?\)/, '').trim();
+// Backward-compatible thickness parser defaulting to 0.75"
+function parseThicknessFromName(name) {
+  return tryParseThicknessFromName(name) ?? 0.75;
+}
+
+// Helper to extract clean material subfolder name from relative path or cached CPOUT header
+function extractMaterialName(relativePath, scannedPath, fileContent, fileName, fileObj = null) {
+  if (classifyProjectFile(fileName) === 'cpout') {
+    let rawInvMat = fileObj ? getCachedCPOUTGeometry(fileObj).material : '';
+    if (!rawInvMat && fileContent) {
+      const matchInv2 = fileContent.match(/INV2\s*,\s*([^,\r\n]+)/i);
+      rawInvMat = matchInv2 ? matchInv2[1] : '';
+    }
+    if (rawInvMat && rawInvMat.trim()) {
+      const matStr = rawInvMat.replace(/\(.*?\)/, '').trim();
       if (matStr) return matStr;
     }
   }
@@ -1511,13 +1838,12 @@ function extractMaterialName(relativePath, scannedPath, fileContent, fileName) {
 
 // Helper to detect target machine of a file
 function detectFileMachine(file) {
-  const nameLower = file.name ? file.name.toLowerCase() : '';
-  const ext = nameLower.split('.').pop();
-  
-  // Explicit file extension rules MUST NOT be overridden by folder keywords
-  if (ext === 'mpr') return 'Homag';
-  if (ext === 'hop') return 'Holzher CNC';
-  if (ext === 'cpout' || ext === 'cpl' || nameLower.startsWith('cpout') || nameLower.includes('cpout')) return 'Holzher Beam Saw';
+  const kind = classifyProjectFile(file && file.name);
+
+  // Explicit file classification MUST NOT be overridden by folder keywords
+  if (kind === 'mpr') return 'Homag';
+  if (kind === 'hop') return 'Holzher CNC';
+  if (kind === 'cpout') return 'Holzher Beam Saw';
 
   if (file.machineHint) {
     if (file.machineHint.includes('Beam Saw')) return 'Holzher Beam Saw';
@@ -1539,7 +1865,7 @@ function detectFileMachine(file) {
     return 'Homag';
   }
   
-  if (ext === 'txt' || ext === 'pull') {
+  if (kind === 'pull') {
     const upperContent = (file.content || '').toUpperCase();
     if (upperContent.includes('THEN BEAM SAW') || upperContent.includes('BEAM SAW')) {
       return 'Holzher Beam Saw';
@@ -1593,7 +1919,13 @@ function processScannedFiles() {
   state.materials = {};
   
   state.files.forEach(file => {
-    const materialName = extractMaterialName(file.relativePath, file.scannedPath, file.content, file.name);
+    const fileName = file.name || '';
+    const kind = classifyProjectFile(fileName);
+    file.isInvalid = false;
+    file.isReintro = false;
+    if (kind === 'ignore') return;
+
+    const materialName = extractMaterialName(file.relativePath, file.scannedPath, file.content, fileName, file);
     const machineType = detectFileMachine(file);
     
     // Create unique key based on material and machine to avoid grouping router and beam saw jobs together
@@ -1601,6 +1933,7 @@ function processScannedFiles() {
     
     if (!state.materials[key]) {
       const prev = previousMetadata[key];
+      const explicitNameThick = tryParseThicknessFromName(materialName);
       state.materials[key] = {
         key: key,
         name: materialName,
@@ -1615,37 +1948,39 @@ function processScannedFiles() {
         face_material: prev ? prev.face_material : '',
         core_substrate: prev ? prev.core_substrate : '',
         backer_material: prev ? prev.backer_material : '',
-        thickness: prev ? prev.thickness : parseThicknessFromName(materialName),
+        thickness: prev ? prev.thickness : (explicitNameThick ?? 0.75),
+        _hasExplicitNameThickness: prev ? true : (explicitNameThick !== null),
+        _thicknessFromGeometry: false,
         grain_direction: prev ? prev.grain_direction : 'Horizontal',
         use_whole_sheets: prev ? (prev.use_whole_sheets || 0) : 0,
-        pullSheetData: null,
-        toolpathData: null
+        pullSheetData: null
       };
     }
     
     const mat = state.materials[key];
     mat.files.push(file);
     
-    const fileName = file.name || '';
-    const ext = fileName.split('.').pop().toLowerCase();
-    const isReintro = fileName.length > 0 && fileName.charAt(0) === 'r';
-    
-    if (isReintro) {
+    if (isReintroCNCFile(fileName)) {
       file.isReintro = true;
       return;
     }
     
     // Parse individual files
-    if (ext === 'mpr') {
-      const parsed = parseMPR(file.content);
+    if (kind === 'mpr') {
+      const geo = getCachedMPRGeometry(file);
+      const parsed = finalizeMPRResult(geo);
       mat.raw_max_x = Math.max(mat.raw_max_x, parsed.raw_max_x);
       mat.raw_max_y = Math.max(mat.raw_max_y, parsed.raw_max_y);
       mat.final_length = Math.max(mat.final_length, parsed.recommended_length);
       mat.final_width = Math.max(mat.final_width, parsed.recommended_width);
-      mat.toolpathData = parsed;
+      if (!mat._hasExplicitNameThickness && !mat._thicknessFromGeometry && geo.thickness > 0) {
+        mat.thickness = geo.thickness;
+        mat._thicknessFromGeometry = true;
+      }
       
       mat.sheets.push({
         fileName: file.name,
+        sourceRelativePath: file.relativePath || '',
         raw_max_x: parsed.raw_max_x,
         raw_max_y: parsed.raw_max_y,
         net_length: parsed.net_length,
@@ -1655,16 +1990,16 @@ function processScannedFiles() {
         hasTrim: parsed.hasTrim,
         ...getPrevSheetData(key, file.name, mat.sheets.length)
       });
-    } else if (ext === 'hop') {
+    } else if (kind === 'hop') {
       const parsed = parseHOP(file.content);
       mat.raw_max_x = Math.max(mat.raw_max_x, parsed.raw_max_x);
       mat.raw_max_y = Math.max(mat.raw_max_y, parsed.raw_max_y);
       mat.final_length = Math.max(mat.final_length, parsed.recommended_length);
       mat.final_width = Math.max(mat.final_width, parsed.recommended_width);
-      mat.toolpathData = parsed;
       
       mat.sheets.push({
         fileName: file.name,
+        sourceRelativePath: file.relativePath || '',
         raw_max_x: parsed.raw_max_x,
         raw_max_y: parsed.raw_max_y,
         net_length: parsed.net_length,
@@ -1674,47 +2009,40 @@ function processScannedFiles() {
         hasTrim: parsed.hasTrim,
         ...getPrevSheetData(key, file.name, mat.sheets.length)
       });
-    } else if (ext === 'cpout' || ext === 'cpl' || fileName.toLowerCase().includes('cpout')) {
-      const parsed = parseCPOUT(file.content);
+    } else if (kind === 'cpout') {
+      const geo = getCachedCPOUTGeometry(file);
+      const parsed = finalizeCPOUTResult(geo);
+      if (!parsed.valid || !parsed.sheets || parsed.sheets.length === 0) {
+        file.isInvalid = true;
+        console.warn('Skipping invalid/empty CPOUT file:', fileName);
+        return;
+      }
       mat.raw_max_x = Math.max(mat.raw_max_x, parsed.raw_max_x);
       mat.raw_max_y = Math.max(mat.raw_max_y, parsed.raw_max_y);
       mat.final_length = Math.max(mat.final_length, parsed.recommended_length);
       mat.final_width = Math.max(mat.final_width, parsed.recommended_width);
-      mat.toolpathData = parsed;
-      
-      if (parsed.sheets && parsed.sheets.length > 0) {
-        parsed.sheets.forEach((ps, s) => {
-          const sName = parsed.sheets.length > 1 ? `${file.name} (Sheet ${s + 1}/${parsed.sheets.length})` : file.name;
-          mat.sheets.push({
-            fileName: sName,
-            raw_max_x: ps.raw_max_x,
-            raw_max_y: ps.raw_max_y,
-            net_length: ps.net_length,
-            net_width: ps.net_width,
-            final_length: ps.recommended_length,
-            final_width: ps.recommended_width,
-            hasTrim: ps.hasTrim,
-            ...getPrevSheetData(key, sName, mat.sheets.length)
-          });
-        });
-      } else {
-        const sheetQty = parsed.sheet_count || 1;
-        for (let s = 0; s < sheetQty; s++) {
-          const sName = sheetQty > 1 ? `${file.name} (Sheet ${s + 1}/${sheetQty})` : file.name;
-          mat.sheets.push({
-            fileName: sName,
-            raw_max_x: parsed.raw_max_x,
-            raw_max_y: parsed.raw_max_y,
-            net_length: parsed.net_length,
-            net_width: parsed.net_width,
-            final_length: parsed.recommended_length,
-            final_width: parsed.recommended_width,
-            hasTrim: parsed.hasTrim,
-            ...getPrevSheetData(key, sName, mat.sheets.length)
-          });
-        }
+      if (!mat._hasExplicitNameThickness && !mat._thicknessFromGeometry && geo.thickness > 0) {
+        mat.thickness = geo.thickness;
+        mat._thicknessFromGeometry = true;
       }
-    } else if (ext === 'txt' || ext === 'pull') {
+
+      parsed.sheets.forEach((ps, s) => {
+        const sName = parsed.sheets.length > 1 ? `${file.name} (Sheet ${s + 1}/${parsed.sheets.length})` : file.name;
+        mat.sheets.push({
+          fileName: sName,
+          sourceRelativePath: file.relativePath || '',
+          sourceSheetIndex: s,
+          raw_max_x: ps.raw_max_x,
+          raw_max_y: ps.raw_max_y,
+          net_length: ps.net_length,
+          net_width: ps.net_width,
+          final_length: ps.recommended_length,
+          final_width: ps.recommended_width,
+          hasTrim: ps.hasTrim,
+          ...getPrevSheetData(key, sName, mat.sheets.length)
+        });
+      });
+    } else if (kind === 'pull') {
       const parsed = parsePullSheet(file.content);
       if (parsed && parsed.length > 0) {
         // Find matching spray booth item for layup details
@@ -1741,10 +2069,12 @@ function processScannedFiles() {
   // Post-process sheets array and prune phantom empty materials
   Object.keys(state.materials).forEach(key => {
     const mat = state.materials[key];
+    delete mat._hasExplicitNameThickness;
+    delete mat._thicknessFromGeometry;
     const hasCncFiles = mat.files.some(f => {
-      if (f.isReintro) return false;
-      const ext = f.name.split('.').pop().toLowerCase();
-      return ['mpr', 'hop', 'cpout', 'cpl'].includes(ext) || f.name.toLowerCase().includes('cpout');
+      if (f.isReintro || f.isInvalid) return false;
+      const k = classifyProjectFile(f.name);
+      return k === 'mpr' || k === 'hop' || k === 'cpout';
     });
     const hasPullData = mat.pullSheetData && mat.pullSheetData.length > 0;
     
@@ -1799,8 +2129,8 @@ function displayScanResults() {
   if (!resultsDiv || !matList || !fileBody) return;
 
   resultsDiv.classList.remove('hidden');
-  matList.innerHTML = '';
-  fileBody.innerHTML = '';
+  matList.replaceChildren();
+  fileBody.replaceChildren();
 
   const materialNames = Object.keys(state.materials);
 
@@ -1869,15 +2199,17 @@ function displayScanResults() {
 
     // 3. Right Table File Rows (Hidden when collapsed by default)
     mat.files.forEach(f => {
-      const ext = f.name.split('.').pop().toUpperCase();
-      const safeExt = escapeHtml(ext);
+      const badgeLabel = getFileTypeBadgeLabel(f.name);
+      const safeExt = escapeHtml(badgeLabel);
       const safeFileName = escapeHtml(f.name);
       const tr = document.createElement('tr');
       tr.className = `material-file-row group-files-${safeKey} hidden`;
 
       const statusBadge = f.isReintro 
         ? `<span class="badge badge-warning">Re-Intro (Excluded)</span>`
-        : `<span class="status-check"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg> Parsed</span>`;
+        : f.isInvalid
+          ? `<span class="badge badge-warning">Skipped (Invalid)</span>`
+          : `<span class="status-check"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg> Parsed</span>`;
 
       tr.innerHTML = `
         <td style="padding-left: 32px; color: var(--text-muted); font-size: 12px;">${safeName}</td>
@@ -1982,24 +2314,37 @@ function updateExpandAllButtonState() {
   }
 }
 
+// Strip trailing "(Machine Type)" disambiguator suffix when displaying or editing a material's clean name
+function stripMachineSuffix(rawName, machineType) {
+  if (!rawName) return '';
+  const trimmed = String(rawName).trim();
+  if (!machineType) return trimmed;
+  const escapedMachine = String(machineType).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return trimmed.replace(new RegExp(`\\s*\\(${escapedMachine}\\)\\s*$`, 'i'), '').trim();
+}
+
 // Build Layout / Laminate Routing Wizard Steps
 function buildWizard() {
   const stepsContainer = document.getElementById('wizard-steps');
-  stepsContainer.innerHTML = '';
+  stepsContainer.replaceChildren();
   
-  Object.keys(state.materials).forEach((name, cardIdx) => {
-    const mat = state.materials[name];
+  Object.keys(state.materials).forEach((key, cardIdx) => {
+    const mat = state.materials[key];
+    if (!mat.key) mat.key = key;
+
+    const cleanMatName = stripMachineSuffix(mat.name || key, mat.machine_type) || (mat.name || key);
+    mat.name = cleanMatName;
     
     const card = document.createElement('div');
     card.className = 'wizard-card';
-    card.setAttribute('data-material', name);
+    card.setAttribute('data-material', key);
     
     // Normalize core substrate state
     if (!mat.core_substrate) {
-      const uName = name.toUpperCase();
+      const uName = cleanMatName.toUpperCase();
       if (uName.includes('BMCP')) mat.core_substrate = 'BMCP';
       else if (uName.includes('WMCP')) mat.core_substrate = 'WMCP';
-      else if (uName.includes('SOLID SURFACE') || /\bSS\b/i.test(name) || uName.endsWith(' SS') || uName.includes(' SS')) mat.core_substrate = 'Solid Surface';
+      else if (uName.includes('SOLID SURFACE') || /\bSS\b/i.test(cleanMatName) || uName.endsWith(' SS') || uName.includes(' SS')) mat.core_substrate = 'Solid Surface';
       else if (uName.includes('PB')) mat.core_substrate = 'PB';
       else if (uName.includes('MDF')) mat.core_substrate = 'MDF';
       else if (uName.includes('PLY') || uName.includes('WOOD')) mat.core_substrate = 'Ply';
@@ -2013,7 +2358,7 @@ function buildWizard() {
     }
     
     const isRaw = mat.layup_required === 0;
-    const safeName = escapeHtml(name);
+    const safeName = escapeHtml(cleanMatName);
     const safeMachine = escapeHtml(mat.machine_type);
     const safeFace = escapeHtml(mat.face_material || '');
     const safeBacker = escapeHtml(mat.backer_material || '');
@@ -2193,21 +2538,39 @@ function buildWizard() {
     if (renameBtn) {
       renameBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const newName = prompt(`Rename material card "${name}":`, name);
-        if (newName !== null && newName.trim() !== '' && newName.trim() !== name) {
-          const trimmedName = newName.trim();
-          
-          const matData = state.materials[name];
+        const newName = prompt(`Rename material "${cleanMatName}":`, cleanMatName);
+        if (newName !== null && newName.trim() !== '') {
+          const matData = state.materials[key];
+          if (!matData) return;
+
+          const trimmedName = stripMachineSuffix(newName.trim(), matData.machine_type) || newName.trim();
+          if (trimmedName === cleanMatName) return;
+
+          const newKey = matData.machine_type ? `${trimmedName} (${matData.machine_type})` : trimmedName;
+          if (newKey !== key && state.materials[newKey]) {
+            showToast('Name Already Exists', `A "${trimmedName}" card for ${matData.machine_type || 'this machine'} already exists.`, 'warning');
+            return;
+          }
+
           matData.name = trimmedName;
-          matData.key = trimmedName;
+          matData.key = newKey;
           
           const newThickness = parseThicknessFromName(trimmedName);
           if (newThickness !== 0.75 || matData.thickness === 0.75) {
             matData.thickness = newThickness;
           }
 
-          state.materials[trimmedName] = matData;
-          delete state.materials[name];
+          if (newKey !== key) {
+            const orderedMaterials = {};
+            Object.keys(state.materials).forEach(k => {
+              if (k === key) {
+                orderedMaterials[newKey] = matData;
+              } else {
+                orderedMaterials[k] = state.materials[k];
+              }
+            });
+            state.materials = orderedMaterials;
+          }
 
           displayScanResults();
           buildWizard();
@@ -2215,23 +2578,29 @@ function buildWizard() {
           renderPullSheetReport();
           saveSessionCache();
 
-          showToast('Material Renamed', `Renamed "${name}" to "${trimmedName}".`, 'success');
+          showToast('Material Renamed', `Renamed "${cleanMatName}" to "${trimmedName}".`, 'success');
         }
       });
     }
 
     const deleteBtn = card.querySelector('.btn-delete-material');
     if (deleteBtn) {
-      deleteBtn.addEventListener('click', (e) => {
+      deleteBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (confirm(`Are you sure you want to delete "${name}" from memory and pull sheet listings?`)) {
-          delete state.materials[name];
+        const confirmed = await showConfirmDialog({
+          title: 'Delete Material Card?',
+          message: `Remove "${cleanMatName}" from memory and pull sheet listings?`,
+          confirmLabel: 'Delete Material',
+          variant: 'danger'
+        });
+        if (confirmed) {
+          delete state.materials[key];
           displayScanResults();
           buildWizard();
           updateDatabasePreview();
           renderPullSheetReport();
           saveSessionCache();
-          showToast('Material Deleted', `"${name}" removed from project memory.`, 'info');
+          showToast('Material Deleted', `"${cleanMatName}" removed from project memory.`, 'info');
         }
       });
     }
@@ -2292,6 +2661,14 @@ function buildWizard() {
         renderPullSheetReport();
         saveSessionCache();
         showToast('Sheet Size Reverted', `Sheet ${sheetIdx + 1} reverted to automated sizing.`, 'info');
+        return;
+      }
+
+      const previewBtn = e.target.closest('.btn-preview-sheet');
+      if (previewBtn) {
+        e.stopPropagation();
+        const sheetIdx = parseInt(previewBtn.dataset.sheetIdx, 10);
+        openSheetPreviewModal(mat.key, sheetIdx);
         return;
       }
 
@@ -2381,6 +2758,16 @@ function renderCardDimensionsBadge(mat) {
              </svg>
            </button>`;
 
+      const hasPreviewSource = hasSheetPreviewGeometry(mat, sheet);
+      const previewBtnHtml = hasPreviewSource
+        ? `<button type="button" class="btn-preview-sheet" data-mat-key="${safeMatKey}" data-sheet-idx="${idx}" title="Preview nested sheet layout" aria-label="Preview sheet ${idx + 1} layout">
+             <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+               <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+               <circle cx="12" cy="12" r="3"></circle>
+             </svg>
+           </button>`
+        : '';
+
       const hasCustom = !!sheet.custom_layup;
       const customLayupBtnHtml = `
         <button type="button" class="btn-custom-layup ${hasCustom ? 'has-custom' : ''}" data-mat-key="${safeMatKey}" data-sheet-idx="${idx}" title="${hasCustom ? 'Edit Custom Lay-Up Diagram' : 'Open Custom Lay-Up Wizard'}" aria-label="${hasCustom ? 'Edit custom lay-up diagram' : 'Open custom lay-up wizard'} for sheet ${idx + 1}">
@@ -2395,7 +2782,7 @@ function renderCardDimensionsBadge(mat) {
       return `
         <div class="sheet-dimension-item" style="display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); align-items: center;">
           <span>Sheet ${idx + 1} (${safeFileName}): ${trimStatusHtml}</span>
-          <span>Raw: <strong>${rawX.toFixed(1)}" x ${rawY.toFixed(1)}"</strong> | Final: <strong>${finX.toFixed(1)}" x ${finY.toFixed(1)}"${safeTagText ? ' ' + safeTagText : ''}</strong>${actionBtnHtml}${customLayupBtnHtml}</span>
+          <span>Raw: <strong>${rawX.toFixed(1)}" x ${rawY.toFixed(1)}"</strong> | Final: <strong>${finX.toFixed(1)}" x ${finY.toFixed(1)}"${safeTagText ? ' ' + safeTagText : ''}</strong>${actionBtnHtml}${previewBtnHtml}${customLayupBtnHtml}</span>
         </div>
       `;
     }).join('')}
@@ -2480,7 +2867,7 @@ function updateDatabasePreview() {
     </tr>
   `;
   
-  summaryRows.innerHTML = '';
+  summaryRows.replaceChildren();
   const rows = getConsolidatedMaterialRows();
   rows.forEach(row => {
     const tr = document.createElement('tr');
@@ -2731,128 +3118,24 @@ function calculateFinalDimension(netDim, rawMaxDim) {
 // ==========================================
 
 // Homag / Weeke Router (*.mpr) Parser
-function parseMPR(content) {
-  let raw_max_x = 0;
-  let raw_max_y = 0;
-  const xaCoords = [];
-  const yaCoords = [];
-  const allXCoords = [];
-  const allYCoords = [];
-  
-  const lines = content.split(/\r?\n/);
-  
-  // Locate [001 header and parse l (length) and w (width)
-  let inHeader = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line === '[001') {
-      inHeader = true;
-      continue;
-    }
-    if (inHeader && line.startsWith('[')) {
-      inHeader = false; // Exited block
-    }
-    if (inHeader) {
-      const matchL = line.match(/^l\s*=\s*"([\d.-]+)"/i);
-      const matchW = line.match(/^w\s*=\s*"([\d.-]+)"/i);
-      if (matchL) raw_max_y = parseFloat(matchL[1]) / 25.4; // Board Length
-      if (matchW) raw_max_x = parseFloat(matchW[1]) / 25.4; // Board Width
-    }
-    
-    // Parse absolute operation placement coordinates XA=, YA=
-    const matchXA = line.match(/^\s*XA\s*=\s*"*([\d.-]+)"*/i);
-    const matchYA = line.match(/^\s*YA\s*=\s*"*([\d.-]+)"*/i);
-    if (matchXA) xaCoords.push(parseFloat(matchXA[1]) / 25.4);
-    if (matchYA) yaCoords.push(parseFloat(matchYA[1]) / 25.4);
-  }
-  
-  // Track contour macro bounding boxes (ignore small notch/groove sub-loops < 1")
-  let curBlockX = [];
-  let curBlockY = [];
-  const partMinXList = [];
-  const partMaxXList = [];
-  const partMinYList = [];
-  const partMaxYList = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    const matchX = line.match(/^\s*(?:\.X|X)\s*=\s*"*([\d.-]+)"*/i);
-    const matchY = line.match(/^\s*(?:\.Y|Y)\s*=\s*"*([\d.-]+)"*/i);
-    if (matchX) {
-      const vx = parseFloat(matchX[1]) / 25.4;
-      curBlockX.push(vx);
-      allXCoords.push(vx);
-    }
-    if (matchY) {
-      const vy = parseFloat(matchY[1]) / 25.4;
-      curBlockY.push(vy);
-      allYCoords.push(vy);
-    }
-
-    if (line.startsWith('<') || i === lines.length - 1) {
-      if (curBlockX.length > 0 && curBlockY.length > 0) {
-        const vx = curBlockX.filter(x => x >= -0.001 && (raw_max_y === 0 || x <= raw_max_y + 0.001));
-        const vy = curBlockY.filter(y => y >= -0.001 && (raw_max_x === 0 || y <= raw_max_x + 0.001));
-        if (vx.length > 0 && vy.length > 0) {
-          const cMinX = Math.min(...vx);
-          const cMaxX = Math.max(...vx);
-          const cMinY = Math.min(...vy);
-          const cMaxY = Math.max(...vy);
-          const spanX = cMaxX - cMinX;
-          const spanY = cMaxY - cMinY;
-          // Only include major part contours (span > 1.0"), ignoring tiny notch sub-loops
-          if (spanX > 1.0 && spanY > 1.0) {
-            partMinXList.push(cMinX);
-            partMaxXList.push(cMaxX);
-            partMinYList.push(cMinY);
-            partMaxYList.push(cMaxY);
-          }
-        }
-        curBlockX = [];
-        curBlockY = [];
-      }
-    }
-  }
-
-  const validAllX = allXCoords.filter(x => x >= -0.001 && (raw_max_y === 0 || x <= raw_max_y + 0.001));
-  const validAllY = allYCoords.filter(y => y >= -0.001 && (raw_max_x === 0 || y <= raw_max_x + 0.001));
-  const net_x = validAllX.length > 0 ? Math.max(...validAllX) - Math.min(...validAllX) : 0;
-  const net_y = validAllY.length > 0 ? Math.max(...validAllY) - Math.min(...validAllY) : 0;
-
-  const minX = partMinXList.length > 0 ? Math.min(...partMinXList) : (validAllX.length > 0 ? Math.min(...validAllX) : 0);
-  const maxX = partMaxXList.length > 0 ? Math.max(...partMaxXList) : (validAllX.length > 0 ? Math.max(...validAllX) : 0);
-  const minY = partMinYList.length > 0 ? Math.min(...partMinYList) : (validAllY.length > 0 ? Math.min(...validAllY) : 0);
-  const maxY = partMaxYList.length > 0 ? Math.max(...partMaxYList) : (validAllY.length > 0 ? Math.max(...validAllY) : 0);
-
-  const recWidth = calculateFinalDimension(net_y, raw_max_x);
-  const recLength = calculateFinalDimension(net_x, raw_max_y);
-
-  // Ensure space from cut parts to all 4 edges of raw board is > 0"
-  let hasTrim = minX > 0.01 && minY > 0.01 && (raw_max_y - maxX) > 0.01 && (raw_max_x - maxY) > 0.01;
-
-  // Also check absolute drilling operations XA/YA if present
-  if (xaCoords.length > 0 && yaCoords.length > 0) {
-    const validXa = xaCoords.filter(x => x >= -0.001 && (raw_max_y === 0 || x <= raw_max_y + 0.001));
-    const validYa = yaCoords.filter(y => y >= -0.001 && (raw_max_x === 0 || y <= raw_max_x + 0.001));
-    if (validXa.length > 0 && validYa.length > 0) {
-      const minXa = Math.min(...validXa);
-      const maxXa = Math.max(...validXa);
-      const minYa = Math.min(...validYa);
-      const maxYa = Math.max(...validYa);
-      const drlTrim = minXa > 0.01 && minYa > 0.01 && (raw_max_y - maxXa) > 0.01 && (raw_max_x - maxYa) > 0.01;
-      hasTrim = hasTrim && drlTrim;
-    }
-  }
-
+function finalizeMPRResult(geo) {
   return {
-    raw_max_x, // Board Width (Dimension 1)
-    raw_max_y, // Board Length (Dimension 2)
-    net_length: net_y, // UI maps this to calcFinX (Width)
-    net_width: net_x,  // UI maps this to calcFinY (Length)
-    recommended_length: recWidth, // UI maps this to finX (Width)
-    recommended_width: recLength, // UI maps this to finY (Length)
-    hasTrim
+    raw_max_x: geo.raw_max_x, // Board Width (Dimension 1)
+    raw_max_y: geo.raw_max_y, // Board Length (Dimension 2)
+    net_length: geo.net_length, // UI maps this to calcFinX (Width)
+    net_width: geo.net_width,  // UI maps this to calcFinY (Length)
+    recommended_length: calculateFinalDimension(geo.net_length, geo.raw_max_x), // UI maps this to finX (Width)
+    recommended_width: calculateFinalDimension(geo.net_width, geo.raw_max_y),  // UI maps this to finY (Length)
+    hasTrim: geo.hasTrim
   };
+}
+
+function parseMPR(content) {
+  return finalizeMPRResult(parseMPRGeometry(content));
+}
+if (typeof window !== 'undefined') {
+  window.parseMPR = parseMPR;
+  window.parseMPRGeometry = parseMPRGeometry;
 }
 
 // Holzher Dynestic Router (*.hop) Parser
@@ -2920,178 +3203,61 @@ function parseHOP(content) {
   };
 }
 
-// Holzher Beam Saw (*.cpout / *.cpl) Parser
-function parseCPOUT(content) {
-  let raw_max_y = 0; // Length
-  let raw_max_x = 0; // Width
-  let sheet_count = 1;
-  let invTrim1 = 0, invTrim2 = 0, invTrim3 = 0, invTrim4 = 0;
-
-  const lines = content.split(/\r?\n/);
-
-  // 1. Parse Inventory header for raw sheet dimensions and trim settings
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    const parts = line.split(',');
-    if (parts[0] === 'INV1') {
-      if (parts[2]) {
-        const qty = parseInt(parts[2].trim(), 10);
-        if (!isNaN(qty) && qty > 0) sheet_count = qty;
-      }
-      if (parts[4]) raw_max_x = parseFloat(parts[4]); // Board Width
-      if (parts[5]) raw_max_y = parseFloat(parts[5]); // Board Length
-      if (parts[6]) invTrim1 = parseFloat(parts[6]);
-      if (parts[7]) invTrim2 = parseFloat(parts[7]);
-      if (parts[8]) invTrim3 = parseFloat(parts[8]);
-      if (parts[9]) invTrim4 = parseFloat(parts[9]);
-      break;
-    }
+// Holzher Beam Saw (*.cpout / cpout.NNN / *.cpl) Parser
+function finalizeCPOUTResult(geo) {
+  if (!geo || !geo.valid) {
+    return {
+      valid: false,
+      raw_max_x: 0,
+      raw_max_y: 0,
+      net_length: 0,
+      net_width: 0,
+      recommended_length: 0,
+      recommended_width: 0,
+      sheet_count: 0,
+      hasTrim: false,
+      sheets: []
+    };
   }
 
-  // 2. Parse Cutting Patterns (PAT1, PAT2 ... BCUT ... CUT1)
-  const patterns = [];
-  let currentPat = null;
-  let currentStrip = null;
+  const finalizedSheets = (geo.sheets || []).map((s) => ({
+    raw_max_x: s.raw_max_x,
+    raw_max_y: s.raw_max_y,
+    net_length: s.net_length, // maps to raw_max_x (Board Width)
+    net_width: s.net_width,   // maps to raw_max_y (Board Length)
+    recommended_length: calculateFinalDimension(s.net_length, s.raw_max_x),
+    recommended_width: calculateFinalDimension(s.net_width, s.raw_max_y),
+    hasTrim: s.hasTrim
+  }));
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    const parts = line.split(',');
-
-    if (parts[0] === 'PAT1') {
-      if (currentPat) patterns.push(currentPat);
-      const patId = parts[1] || '';
-      const ripDir = (parts[2] || 'L').trim().toUpperCase(); // L = Lengthwise rip, S/C = Crosswise rip
-      const sheetQty = parseInt(parts[3] || '1', 10) || 1;
-      currentPat = {
-        id: patId,
-        ripDir: ripDir,
-        sheetQty: sheetQty,
-        strips: []
-      };
-      currentStrip = null;
-    } else if (parts[0] === 'CUT1' && currentPat) {
-      const level = parts[1] ? parts[1].trim() : '';
-      const dim = parseFloat(parts[2]) || 0;
-      const type = parts[3] ? parseInt(parts[3].trim(), 10) : 0; // 0 = part strip, 1 = part, 2 = offcut
-      const id = parts[4] ? parts[4].trim() : '';
-
-      if (level === '01') {
-        currentStrip = {
-          dim: dim,
-          type: type,
-          id: id,
-          cuts: []
-        };
-        currentPat.strips.push(currentStrip);
-      } else if (currentStrip && level === '02') {
-        currentStrip.cuts.push({
-          level: level,
-          dim: dim,
-          type: type,
-          id: id
-        });
-      }
-    }
-  }
-  if (currentPat) patterns.push(currentPat);
-
-  const sheets = [];
-
-  if (patterns.length > 0) {
-    for (const pat of patterns) {
-      const isRipAlongLength = (pat.ripDir === 'L');
-
-      // Primary cuts (level 01) with type !== 2 contain parts
-      const partStrips = pat.strips.filter(s => s.type !== 2);
-      const ripDim = partStrips.reduce((sum, s) => sum + s.dim, 0);
-
-      // In each part strip, secondary cuts (level 02) with type !== 2 are parts
-      let maxCrossDim = 0;
-      for (const s of partStrips) {
-        const stripPartCuts = s.cuts.filter(c => c.type !== 2);
-        const crossSum = stripPartCuts.reduce((sum, c) => sum + c.dim, 0);
-        if (crossSum > maxCrossDim) maxCrossDim = crossSum;
-      }
-
-      let net_width = 0;  // along raw_max_x (Board Width)
-      let net_length = 0; // along raw_max_y (Board Length)
-
-      if (isRipAlongLength) {
-        net_width = ripDim;
-        net_length = maxCrossDim;
-      } else {
-        net_width = maxCrossDim;
-        net_length = ripDim;
-      }
-
-      const recWidth = calculateFinalDimension(net_width, raw_max_x);
-      const recLength = calculateFinalDimension(net_length, raw_max_y);
-      const sheetHasTrim = (invTrim1 > 0.001 || invTrim2 > 0.001 || invTrim3 > 0.001 || invTrim4 > 0.001) ||
-                           (net_width > 0 && net_length > 0 && (net_width < raw_max_x - 0.01 || net_length < raw_max_y - 0.01));
-
-      for (let s = 0; s < pat.sheetQty; s++) {
-        sheets.push({
-          raw_max_x,
-          raw_max_y,
-          net_length: net_width, // maps to raw_max_x (Width)
-          net_width: net_length,  // maps to raw_max_y (Length)
-          recommended_length: recWidth,
-          recommended_width: recLength,
-          hasTrim: sheetHasTrim
-        });
-      }
-    }
-  }
-
-  // Fallback to ORD1 if no PAT1/CUT1 patterns could be parsed
-  if (sheets.length === 0) {
-    const ordLengths = [];
-    const ordWidths = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      const parts = line.split(',');
-      if (parts[0] === 'ORD1') {
-        if (parts[3]) ordLengths.push(parseFloat(parts[3]));
-        if (parts[4]) ordWidths.push(parseFloat(parts[4]));
-      }
-    }
-    const net_l = ordLengths.length > 0 ? Math.max(...ordLengths) : 0;
-    const net_w = ordWidths.reduce((a, b) => a + b, 0);
-    const recWidth = calculateFinalDimension(net_w, raw_max_x);
-    const recLength = calculateFinalDimension(net_l, raw_max_y);
-    const hasTrim = (invTrim1 > 0.001 || invTrim2 > 0.001 || invTrim3 > 0.001 || invTrim4 > 0.001) ||
-                    (net_w > 0 && net_l > 0 && (net_w < raw_max_x - 0.01 || net_l < raw_max_y - 0.01));
-    for (let s = 0; s < sheet_count; s++) {
-      sheets.push({
-        raw_max_x,
-        raw_max_y,
-        net_length: net_w,
-        net_width: net_l,
-        recommended_length: recWidth,
-        recommended_width: recLength,
-        hasTrim
-      });
-    }
-  }
-
-  const maxRecWidth = sheets.length > 0 ? Math.max(...sheets.map(s => s.recommended_length)) : raw_max_x;
-  const maxRecLength = sheets.length > 0 ? Math.max(...sheets.map(s => s.recommended_width)) : raw_max_y;
-  const maxNetW = sheets.length > 0 ? Math.max(...sheets.map(s => s.net_length)) : 0;
-  const maxNetL = sheets.length > 0 ? Math.max(...sheets.map(s => s.net_width)) : 0;
-  const anyTrim = sheets.some(s => s.hasTrim);
+  const maxRecWidth = finalizedSheets.length > 0
+    ? Math.max(...finalizedSheets.map((s) => s.recommended_length))
+    : geo.raw_max_x;
+  const maxRecLength = finalizedSheets.length > 0
+    ? Math.max(...finalizedSheets.map((s) => s.recommended_width))
+    : geo.raw_max_y;
 
   return {
-    raw_max_x,
-    raw_max_y,
-    net_length: maxNetW,
-    net_width: maxNetL,
+    valid: finalizedSheets.length > 0 && geo.raw_max_x > 0 && geo.raw_max_y > 0,
+    raw_max_x: geo.raw_max_x,
+    raw_max_y: geo.raw_max_y,
+    net_length: geo.net_length,
+    net_width: geo.net_width,
     recommended_length: maxRecWidth,
     recommended_width: maxRecLength,
-    sheet_count: sheets.length,
-    hasTrim: anyTrim,
-    sheets
+    sheet_count: finalizedSheets.length,
+    hasTrim: geo.hasTrim,
+    sheets: finalizedSheets
   };
+}
+
+function parseCPOUT(content) {
+  return finalizeCPOUTResult(parseCPOUTGeometry(content));
+}
+if (typeof window !== 'undefined') {
+  window.parseCPOUT = parseCPOUT;
+  window.parseCPOUTGeometry = parseCPOUTGeometry;
+  window.isBeamsawFilename = isBeamsawFilename;
 }
 
 // Pull Sheet Parser (handles both specification stack block format and CNC Run CSV format)
@@ -3152,7 +3318,7 @@ function parsePullSheet(content) {
         }
         
         const isBeamSaw = fileName.toUpperCase().startsWith('RY');
-        const isHolzherCnc = fileName.toUpperCase().startsWith('RF') || fileName.toUpperCase().startsWith('RH');
+        const isHolzherCnc = fileName.toUpperCase().startsWith('RF');
         const dest = isBeamSaw ? 'Holzher Beam Saw' : (isHolzherCnc ? 'Holzher CNC' : 'Homag');
         
         items.push({
@@ -3721,7 +3887,7 @@ function restoreSessionCache() {
     if (cacheData.pastedPathsList && Array.isArray(cacheData.pastedPathsList) && cacheData.pastedPathsList.length > 0) {
       const container = document.getElementById('paths-list-container');
       if (container) {
-        container.innerHTML = '';
+        container.replaceChildren();
         cacheData.pastedPathsList.forEach(pathVal => {
           addRestoredFolderRow(pathVal, 'Saved');
         });
@@ -3760,8 +3926,10 @@ function downloadJsonFile(fileName, dataObj) {
   a.download = fileName;
   document.body.appendChild(a);
   a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 200);
 }
 
 // Save / Export job state directly to the inputted project directory without save dialogue
@@ -3882,17 +4050,7 @@ async function handleSaveJob() {
 
   // 3. Fallback: Browser file download trigger
   try {
-    const blob = new Blob([JSON.stringify(jobPayload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    }, 200);
+    downloadJsonFile(fileName, jobPayload);
     showToast('Job Downloaded', `Downloaded "${fileName}".`, 'success');
     saveSessionCache();
     return;
@@ -3917,10 +4075,22 @@ function handleImportJobFile(event) {
   if (!file) return;
 
   const reader = new FileReader();
-  reader.onload = (e) => {
+  reader.onload = async (e) => {
     try {
       const content = e.target.result;
       const jobData = JSON.parse(content);
+      if (hasActiveProjectWork()) {
+        const confirmed = await showConfirmDialog({
+          title: 'Replace Current Project?',
+          message: `Importing "${file.name}" will replace the currently loaded folders, materials, and manual edits.`,
+          confirmLabel: 'Replace Project',
+          variant: 'primary'
+        });
+        if (!confirmed) {
+          showToast('Import Cancelled', 'Kept the active project workspace unchanged.', 'info');
+          return;
+        }
+      }
       applyImportedJobData(jobData, file.name);
     } catch (err) {
       console.error('Failed to parse imported job file:', err);
@@ -3969,7 +4139,7 @@ function applyImportedJobData(jobData, fileName = '') {
   state.pastedPath = '';
   const container = document.getElementById('paths-list-container');
   if (container) {
-    container.innerHTML = '';
+    container.replaceChildren();
   }
 
   const pathsList = (jobData.pastedPathsList && Array.isArray(jobData.pastedPathsList) && jobData.pastedPathsList.length > 0)
@@ -3986,14 +4156,11 @@ function applyImportedJobData(jobData, fileName = '') {
   }
   updateFolderListSummary();
 
-  // 4. Restore files & materials
-  if (jobData.files && Array.isArray(jobData.files)) {
-    state.files = jobData.files;
-  }
-
-  if (jobData.materials && typeof jobData.materials === 'object') {
-    state.materials = jobData.materials;
-  }
+  // 4. Restore & normalize files & materials (clearing any prior workspace leftovers)
+  state.files = Array.isArray(jobData.files) ? jobData.files : [];
+  state.materials = (jobData.materials && typeof jobData.materials === 'object' && !Array.isArray(jobData.materials))
+    ? jobData.materials
+    : {};
 
   // 5. Re-render UI components
   displayScanResults();
@@ -4359,7 +4526,15 @@ function generateCustomLayupSvg(layupData) {
   `;
 }
 
-let lastFocusedBeforeModal = null;
+function cleanupLayupModalState() {
+  const modal = document.getElementById('layup-wizard-modal');
+  if (modal) modal.classList.add('hidden');
+  if (layupKonvaStage) {
+    layupKonvaStage.destroy();
+    layupKonvaStage = null;
+  }
+  currentLayupState = null;
+}
 
 // Open Lay-Up Wizard for a specific material and sheet
 function openLayupWizard(matKey, sheetIdx) {
@@ -4372,12 +4547,28 @@ function openLayupWizard(matKey, sheetIdx) {
   const sheetLength = Math.max(currentLen, currentWid);
   const sheetWidth = Math.min(currentLen, currentWid);
 
+  const sheetDrawing = getCachedSheetDrawing(mat, sheet);
+  const overlayRotated = currentLen > currentWid;
+  let overlayOffsetX = 0;
+  let overlayOffsetY = 0;
+  if (sheetDrawing && sheetDrawing.bounds) {
+    const rawL = sheetDrawing.raw_max_y || currentWid;
+    const rawW = sheetDrawing.raw_max_x || currentLen;
+    const b = sheetDrawing.bounds;
+    if (currentWid < rawL - 0.01) {
+      const extraX = Math.max(0, currentWid - (b.maxX - b.minX));
+      overlayOffsetX = Math.max(0, Math.min(rawL - currentWid, b.minX - extraX * 0.5));
+    }
+    if (currentLen < rawW - 0.01) {
+      const extraY = Math.max(0, currentLen - (b.maxY - b.minY));
+      overlayOffsetY = Math.max(0, Math.min(rawW - currentLen, b.minY - extraY * 0.5));
+    }
+  }
+
   const existing = sheet.custom_layup || {};
   const splitOrientation = existing.splitOrientation || 'vertical';
   const defaultSplitPos = splitOrientation === 'vertical' ? sheetLength / 2 : sheetWidth / 2;
   const splitPos = existing.splitPos !== undefined ? existing.splitPos : defaultSplitPos;
-
-  lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   currentLayupState = {
     matKey: matKey,
@@ -4391,7 +4582,12 @@ function openLayupWizard(matKey, sheetIdx) {
     grainDirection: mat.grain_direction || 'Horizontal',
     useFeetInches: existing.useFeetInches || false,
     precision: existing.precision || '16',
-    hasExisting: !!sheet.custom_layup
+    hasExisting: !!sheet.custom_layup,
+    sheetDrawing: sheetDrawing,
+    overlayRotated: overlayRotated,
+    overlayOffsetX: overlayOffsetX,
+    overlayOffsetY: overlayOffsetY,
+    showPartsOverlay: true
   };
 
   const modal = document.getElementById('layup-wizard-modal');
@@ -4402,6 +4598,9 @@ function openLayupWizard(matKey, sheetIdx) {
   const checkFeetInches = document.getElementById('check-feet-inches');
   const selectPrecision = document.getElementById('select-layup-precision');
   const revertBtn = document.getElementById('btn-revert-layup');
+  const overlayDivider = document.getElementById('layup-parts-overlay-divider');
+  const overlayGroup = document.getElementById('layup-parts-overlay-group');
+  const checkShowParts = document.getElementById('check-layup-show-parts');
 
   if (title) title.textContent = `${mat.name} (Sheet ${sheetIdx + 1})`;
   if (subtitle) subtitle.textContent = `Current Sheet Size: ${sheetLength.toFixed(3)}" x ${sheetWidth.toFixed(3)}" | Core Substrate: ${mat.core_substrate || 'PB'} | Grain: ${currentLayupState.grainDirection}`;
@@ -4411,36 +4610,32 @@ function openLayupWizard(matKey, sheetIdx) {
   if (checkFeetInches) checkFeetInches.checked = currentLayupState.useFeetInches;
   if (selectPrecision) selectPrecision.value = currentLayupState.precision;
   if (revertBtn) revertBtn.style.display = currentLayupState.hasExisting ? 'block' : 'none';
+  if (overlayDivider) overlayDivider.style.display = sheetDrawing ? '' : 'none';
+  if (overlayGroup) overlayGroup.style.display = sheetDrawing ? '' : 'none';
+  if (checkShowParts) checkShowParts.checked = true;
 
-  const appShell = document.querySelector('.app-container');
-  if (appShell) appShell.setAttribute('inert', '');
-
-  if (modal) modal.classList.remove('hidden');
+  if (modal) {
+    modal.classList.remove('hidden');
+    if (typeof modal.showModal === 'function' && !modal.open) {
+      modal.showModal();
+    }
+  }
 
   renderLayupKonvaCanvas();
 
-  if (modal) {
-    const focusTarget = document.getElementById('btn-close-layup-modal') || modal.querySelector('button, input, select, [tabindex]:not([tabindex="-1"])');
-    if (focusTarget && typeof focusTarget.focus === 'function') {
-      focusTarget.focus();
-    }
+  const closeFocusBtn = document.getElementById('btn-close-layup-modal');
+  if (closeFocusBtn && typeof closeFocusBtn.focus === 'function') {
+    closeFocusBtn.focus();
   }
 }
 
 function closeLayupModal() {
   const modal = document.getElementById('layup-wizard-modal');
-  if (modal) modal.classList.add('hidden');
-  const appShell = document.querySelector('.app-container');
-  if (appShell) appShell.removeAttribute('inert');
-  if (layupKonvaStage) {
-    layupKonvaStage.destroy();
-    layupKonvaStage = null;
+  if (modal && modal.open && typeof modal.close === 'function') {
+    modal.close();
+  } else {
+    cleanupLayupModalState();
   }
-  currentLayupState = null;
-  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function' && lastFocusedBeforeModal.isConnected) {
-    lastFocusedBeforeModal.focus();
-  }
-  lastFocusedBeforeModal = null;
 }
 
 // Render Interactive Konva Canvas
@@ -4454,7 +4649,7 @@ function renderLayupKonvaCanvas() {
     layupKonvaStage.destroy();
     layupKonvaStage = null;
   }
-  container.innerHTML = '';
+  container.replaceChildren();
 
   const stageW = 640;
   const stageH = 390;
@@ -4571,6 +4766,27 @@ function renderLayupKonvaCanvas() {
     listening: false
   });
   layer.add(outerBorder);
+
+  // 1b. Ghost Nested Part / Saw Layout Overlay (Homag .mpr or Holzher Beam Saw cpout.*)
+  if (stateObj.sheetDrawing && stateObj.showPartsOverlay) {
+    const { group: overlayGroup } = createSheetGeometryGroup({
+      Konva,
+      drawing: stateObj.sheetDrawing,
+      originX,
+      originY,
+      scale,
+      viewWidth: totalL,
+      viewHeight: totalW,
+      rotated: !!stateObj.overlayRotated,
+      offsetX: stateObj.overlayOffsetX || 0,
+      offsetY: stateObj.overlayOffsetY || 0,
+      mode: 'layup-overlay',
+      visibility: { parts: true, secondary: true, drills: true, chop: false },
+      clipToSheet: true,
+      palette: getSheetKonvaPalette(isDarkTheme)
+    });
+    layer.add(overlayGroup);
+  }
 
   // 2. Grain Direction Symbols (Horizontal or Vertical)
   let grain1Group = null;
@@ -5147,6 +5363,24 @@ function renderLayupKonvaCanvas() {
   layupKonvaStage.add(layer);
 }
 
+function attachDialogLightDismiss(modal) {
+  if (!modal || 'closedBy' in HTMLDialogElement.prototype) return;
+  let pressedOutside = false;
+  const isOutsideDialogSurface = (e) => {
+    const surface = modal.querySelector('.layup-wizard-dialog') || modal;
+    const r = surface.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  modal.addEventListener('pointerdown', (e) => {
+    pressedOutside = isOutsideDialogSurface(e);
+  });
+  modal.addEventListener('pointerup', (e) => {
+    if (pressedOutside && isOutsideDialogSurface(e) && modal.open) {
+      modal.close();
+    }
+  });
+}
+
 // Initialize Lay-Up Wizard Modal event listeners
 function initLayupWizardModalEvents() {
   const closeBtn = document.getElementById('btn-close-layup-modal');
@@ -5156,6 +5390,7 @@ function initLayupWizardModalEvents() {
   const radioVert = document.getElementById('radio-split-vertical');
   const radioHorz = document.getElementById('radio-split-horizontal');
   const checkFeetInches = document.getElementById('check-feet-inches');
+  const checkShowParts = document.getElementById('check-layup-show-parts');
   const selectPrecision = document.getElementById('select-layup-precision');
   const modal = document.getElementById('layup-wizard-modal');
 
@@ -5163,36 +5398,22 @@ function initLayupWizardModalEvents() {
   if (cancelBtn) cancelBtn.addEventListener('click', closeLayupModal);
 
   if (modal) {
-    modal.addEventListener('click', (e) => {
-      if (e.target === modal) closeLayupModal();
+    modal.addEventListener('close', cleanupLayupModalState);
+    modal.addEventListener('cancel', (e) => {
+      // Ignore cancel events bubbling up from nested file inputs
+      if (e.target !== modal) return;
     });
+    attachDialogLightDismiss(modal);
   }
 
-  document.addEventListener('keydown', (e) => {
-    if (!modal || modal.classList.contains('hidden')) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeLayupModal();
-      return;
-    }
-    if (e.key === 'Tab') {
-      const focusables = Array.from(
-        modal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
-      ).filter(el => el.offsetParent !== null || el === document.activeElement);
-      if (focusables.length === 0) return;
-      const firstEl = focusables[0];
-      const lastEl = focusables[focusables.length - 1];
-      if (e.shiftKey) {
-        if (document.activeElement === firstEl || !modal.contains(document.activeElement)) {
-          e.preventDefault();
-          lastEl.focus();
-        }
-      } else if (document.activeElement === lastEl || !modal.contains(document.activeElement)) {
-        e.preventDefault();
-        firstEl.focus();
+  if (checkShowParts) {
+    checkShowParts.addEventListener('change', () => {
+      if (currentLayupState) {
+        currentLayupState.showPartsOverlay = checkShowParts.checked;
+        renderLayupKonvaCanvas();
       }
-    }
-  });
+    });
+  }
 
   if (radioVert) {
     radioVert.addEventListener('change', () => {
@@ -5292,6 +5513,240 @@ function initLayupWizardModalEvents() {
       if (rebuiltTrigger) rebuiltTrigger.focus();
     });
   }
+}
+
+// ==========================================
+// Homag MPR 2D Sheet Preview Modal (Konva.js)
+// ==========================================
+
+let mprPreviewStage = null;
+let currentMPRPreviewState = null;
+
+function cleanupMPRPreviewState() {
+  const modal = document.getElementById('mpr-preview-modal');
+  if (modal) modal.classList.add('hidden');
+  if (mprPreviewStage) {
+    mprPreviewStage.destroy();
+    mprPreviewStage = null;
+  }
+  currentMPRPreviewState = null;
+}
+
+function closeMPRPreviewModal() {
+  const modal = document.getElementById('mpr-preview-modal');
+  if (modal && modal.open && typeof modal.close === 'function') {
+    modal.close();
+  } else {
+    cleanupMPRPreviewState();
+  }
+}
+
+function renderSheetPreviewMetrics(drawing, resolvedDims) {
+  const metricsEl = document.getElementById('mpr-preview-metrics');
+  if (!metricsEl || !drawing) return;
+
+  const isCpout = drawing.sourceType === 'cpout';
+  const netStr = `${drawing.net_length.toFixed(2)}" × ${drawing.net_width.toFixed(2)}"`;
+  const pullStr = `${resolvedDims.finX.toFixed(1)}" × ${resolvedDims.finY.toFixed(1)}"`;
+
+  const pills = [];
+  if (isCpout) {
+    const meta = drawing.sawMeta || {};
+    const partCount = meta.partCount !== undefined
+      ? meta.partCount
+      : drawing.contours.filter(c => c.category === 'part').length;
+    const offcutCount = meta.offcutCount !== undefined
+      ? meta.offcutCount
+      : drawing.contours.filter(c => c.category === 'secondary').length;
+    const ripLabel = meta.ripDir === 'S'
+      ? 'Crosswise (S)'
+      : meta.ripDir === 'L'
+        ? 'Lengthwise (L)'
+        : (meta.ripDir || 'L');
+    const kerfVal = Number.isFinite(meta.kerfRip) ? meta.kerfRip.toFixed(2) : '0.00';
+
+    pills.push(
+      `<span class="mpr-trim-pill">Parts: ${partCount}${offcutCount > 0 ? ` · Offcuts: ${offcutCount}` : ''}</span>`,
+      `<span class="mpr-trim-pill">Rip: ${escapeHtml(ripLabel)} · Kerf: ${escapeHtml(kerfVal)}"</span>`
+    );
+  } else {
+    const partCount = drawing.contours.filter(c => c.category === 'part').length;
+    const drillCount = drawing.drills ? drawing.drills.length : 0;
+    const horizDrillCount = drawing.horizontalDrills ? drawing.horizontalDrills.length : 0;
+    pills.push(
+      `<span class="mpr-trim-pill">Parts: ${partCount}${drillCount > 0 ? ` · Drills: ${drillCount}` : ''}${horizDrillCount > 0 ? ` · Edge Bores: ${horizDrillCount}` : ''}</span>`
+    );
+  }
+
+  pills.push(
+    `<span class="mpr-trim-pill">Net Cut: ${escapeHtml(netStr)}</span>`,
+    `<span class="mpr-trim-pill">Pull Size: ${escapeHtml(pullStr)}</span>`
+  );
+
+  if (drawing.trimEdges) {
+    const edgeLabels = [
+      ['left', 'Left (X=0)'],
+      ['right', 'Right (X=L)'],
+      ['bottom', 'Bottom (Y=0)'],
+      ['top', 'Top (Y=W)'],
+    ];
+    for (let i = 0; i < edgeLabels.length; i++) {
+      const [key, label] = edgeLabels[i];
+      const val = drawing.trimEdges[key];
+      const ok = val > 0.01;
+      pills.push(
+        `<span class="mpr-trim-pill ${ok ? 'ok' : 'warn'}">${escapeHtml(label)}: ${val.toFixed(2)}" ${ok ? '✓' : '✕'}</span>`
+      );
+    }
+  }
+
+  metricsEl.innerHTML = pills.join('');
+}
+
+function setPreviewToggleAvailability(checkboxId, wrapId, available, defaultChecked) {
+  const cb = document.getElementById(checkboxId);
+  const wrap = document.getElementById(wrapId);
+  if (!cb) return false;
+  cb.disabled = !available;
+  cb.checked = available ? defaultChecked : false;
+  if (wrap) wrap.classList.toggle('is-disabled', !available);
+  return cb.checked;
+}
+
+function openSheetPreviewModal(matKey, sheetIdx) {
+  const mat = state.materials[matKey];
+  if (!mat || !mat.sheets || !mat.sheets[sheetIdx]) return;
+  const sheet = mat.sheets[sheetIdx];
+  const drawing = getCachedSheetDrawing(mat, sheet);
+  if (!drawing) {
+    showToast('Preview Unavailable', '2D sheet preview is available for Homag .mpr and Beam Saw CPOUT pattern files.', 'info');
+    return;
+  }
+
+  const resolvedDims = resolveSheetDimensions(sheet, mat);
+  const modal = document.getElementById('mpr-preview-modal');
+  const badgeEl = document.getElementById('mpr-preview-badge');
+  const title = document.getElementById('mpr-preview-title');
+  const subtitle = document.getElementById('mpr-preview-subtitle');
+  const container = document.getElementById('mpr-preview-konva-container');
+  const secondaryLabelEl = document.getElementById('label-preview-secondary');
+  const chopLabelEl = document.getElementById('label-preview-chop');
+  const drillsWrapEl = document.getElementById('wrap-preview-drills');
+  if (!modal || !container || typeof Konva === 'undefined') return;
+
+  if (mprPreviewStage) {
+    mprPreviewStage.destroy();
+    mprPreviewStage = null;
+  }
+  container.replaceChildren();
+
+  const isCpout = drawing.sourceType === 'cpout';
+  if (badgeEl) badgeEl.textContent = isCpout ? 'Holzher Beam Saw Sheet Preview' : 'Homag MPR Sheet Preview';
+  if (secondaryLabelEl) secondaryLabelEl.textContent = isCpout ? 'Offcuts / Drops' : 'Grooves & Bevels';
+  if (chopLabelEl) chopLabelEl.textContent = isCpout ? 'Saw Kerf Cuts' : 'Chop Cuts';
+  if (drillsWrapEl) drillsWrapEl.style.display = isCpout ? 'none' : '';
+
+  const hasSecondary = drawing.contours.some(c => c.category === 'secondary');
+  const hasDrills = !isCpout && ((drawing.drills && drawing.drills.length > 0) || (drawing.horizontalDrills && drawing.horizontalDrills.length > 0));
+  const hasChop = drawing.contours.some(c => c.category === 'chop');
+
+  const showCrop = setPreviewToggleAvailability('check-preview-crop', 'wrap-preview-crop', true, true);
+  const showSecondary = setPreviewToggleAvailability('check-preview-secondary', 'wrap-preview-secondary', hasSecondary, hasSecondary);
+  const showDrills = setPreviewToggleAvailability('check-preview-drills', 'wrap-preview-drills', hasDrills, hasDrills);
+  const showChop = setPreviewToggleAvailability('check-preview-chop', 'wrap-preview-chop', hasChop, false);
+
+  if (title) title.textContent = `${mat.name} — Sheet ${sheetIdx + 1} (${sheet.fileName || 'Nest'})`;
+  if (subtitle) {
+    subtitle.textContent = `Raw: ${resolvedDims.rawX.toFixed(1)}" × ${resolvedDims.rawY.toFixed(1)}" | Pull: ${resolvedDims.finX.toFixed(1)}" × ${resolvedDims.finY.toFixed(1)}" | Trim: ${drawing.hasTrim ? 'All 4 Edges ✓' : 'Edge Touching ✕'}`;
+  }
+
+  renderSheetPreviewMetrics(drawing, resolvedDims);
+
+  modal.classList.remove('hidden');
+  if (typeof modal.showModal === 'function' && !modal.open) {
+    modal.showModal();
+  }
+
+  const isDarkTheme = document.documentElement.classList.contains('dark');
+  const rendered = renderSheetPreviewStage({
+    Konva,
+    container: 'mpr-preview-konva-container',
+    drawing,
+    resolvedDims,
+    visibility: {
+      crop: showCrop,
+      parts: true,
+      secondary: showSecondary,
+      drills: showDrills,
+      chop: showChop,
+    },
+    isDark: isDarkTheme,
+  });
+
+  mprPreviewStage = rendered.stage;
+  currentMPRPreviewState = {
+    matKey,
+    sheetIdx,
+    layer: rendered.layer,
+    geometryShapes: rendered.geometryShapes,
+    cropBoxGroup: rendered.cropBoxGroup,
+  };
+
+  const closeFocusBtn = document.getElementById('btn-close-mpr-preview');
+  if (closeFocusBtn && typeof closeFocusBtn.focus === 'function') {
+    closeFocusBtn.focus();
+  }
+}
+
+function initMPRPreviewModalEvents() {
+  const modal = document.getElementById('mpr-preview-modal');
+  const closeBtn = document.getElementById('btn-close-mpr-preview');
+  const closeFooterBtn = document.getElementById('btn-close-mpr-preview-footer');
+  const openLayupBtn = document.getElementById('btn-preview-open-layup');
+
+  if (closeBtn) closeBtn.addEventListener('click', closeMPRPreviewModal);
+  if (closeFooterBtn) closeFooterBtn.addEventListener('click', closeMPRPreviewModal);
+
+  if (modal) {
+    modal.addEventListener('close', cleanupMPRPreviewState);
+    attachDialogLightDismiss(modal);
+  }
+
+  const layerToggles = [
+    ['check-preview-crop', () => currentMPRPreviewState && currentMPRPreviewState.cropBoxGroup],
+    ['check-preview-secondary', () => currentMPRPreviewState && currentMPRPreviewState.geometryShapes.secondary],
+    ['check-preview-drills', () => currentMPRPreviewState && currentMPRPreviewState.geometryShapes.drills],
+    ['check-preview-chop', () => currentMPRPreviewState && currentMPRPreviewState.geometryShapes.chop],
+  ];
+
+  for (let i = 0; i < layerToggles.length; i++) {
+    const [id, getNode] = layerToggles[i];
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.addEventListener('change', () => {
+      const node = getNode();
+      if (node && currentMPRPreviewState && currentMPRPreviewState.layer) {
+        node.visible(el.checked);
+        currentMPRPreviewState.layer.batchDraw();
+      }
+    });
+  }
+
+  if (openLayupBtn) {
+    openLayupBtn.addEventListener('click', () => {
+      if (!currentMPRPreviewState) return;
+      const { matKey, sheetIdx } = currentMPRPreviewState;
+      closeMPRPreviewModal();
+      openLayupWizard(matKey, sheetIdx);
+    });
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.openSheetPreviewModal = openSheetPreviewModal;
+  window.openMPRPreviewModal = openSheetPreviewModal;
+  window.parseMPRDrawing = parseMPRDrawing;
+  window.parseCPOUTDrawing = parseCPOUTDrawing;
 }
 
 

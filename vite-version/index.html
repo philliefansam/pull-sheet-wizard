@@ -32,12 +32,14 @@
     
     <!-- Sidebar -->
     <aside class="sidebar">
+      <!-- Company logo header preserved for future re-enablement
       <div class="sidebar-header">
         <div class="logo-container" style="display: flex; align-items: center; justify-content: center; gap: 12px;">
-          <img src="./src/logo.png" alt="Corporate Interiors Emblem" style="height: 36px; width: auto; object-fit: contain;">
+          <img src="./src/assets/logo.png" alt="Corporate Interiors Emblem" style="height: 36px; width: auto; object-fit: contain;">
           <h2 style="margin: 0; white-space: nowrap;">Corporate Interiors</h2>
         </div>
       </div>
+      -->
       
       <nav class="nav-menu" aria-label="Primary">
         <a href="#" class="nav-item active" id="nav-dashboard" aria-current="page">
@@ -331,7 +333,7 @@
   <div id="pull-sheet-report-container" class="pull-sheet-report-container"></div>
 
   <!-- Interactive Lay-Up Wizard Modal (Konva.js) -->
-  <div id="layup-wizard-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="layup-modal-title">
+  <dialog id="layup-wizard-modal" class="native-modal-dialog no-print hidden" aria-labelledby="layup-modal-title" closedby="any">
     <div class="layup-wizard-dialog">
       <div class="layup-wizard-header">
         <div class="layup-wizard-title-group">
@@ -339,7 +341,7 @@
           <h3 id="layup-modal-title">Material Name (Sheet 1)</h3>
           <p id="layup-modal-subtitle">Configure custom laminate bisecting cut line & dimensions</p>
         </div>
-        <button id="btn-close-layup-modal" type="button" class="btn-modal-close" aria-label="Close modal and discard changes" title="Close (Discard changes)">
+        <button id="btn-close-layup-modal" type="button" class="btn-modal-close" aria-label="Close modal and discard changes" title="Close (Discard changes)" autofocus>
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"></line>
             <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -379,6 +381,13 @@
             <option value="decimal">Decimal (.000)</option>
           </select>
         </div>
+        <div class="layup-toolbar-divider" id="layup-parts-overlay-divider" style="display: none;"></div>
+        <div class="layup-toolbar-group" id="layup-parts-overlay-group" style="display: none;">
+          <label class="layup-checkbox-label">
+            <input type="checkbox" id="check-layup-show-parts" checked>
+            <span>Show Nested Parts</span>
+          </label>
+        </div>
       </div>
 
       <!-- Blueprint Canvas Viewport -->
@@ -406,7 +415,86 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
+
+  <!-- Homag MPR 2D Sheet Preview Modal (Konva.js) -->
+  <dialog id="mpr-preview-modal" class="native-modal-dialog no-print hidden" aria-labelledby="mpr-preview-title" closedby="any">
+    <div class="layup-wizard-dialog">
+      <div class="layup-wizard-header">
+        <div class="layup-wizard-title-group">
+          <div id="mpr-preview-badge" class="layup-blueprint-badge">Sheet Preview</div>
+          <h3 id="mpr-preview-title">Sheet Preview</h3>
+          <p id="mpr-preview-subtitle">Raw Stock vs. Nested Cut Parts</p>
+        </div>
+        <button id="btn-close-mpr-preview" type="button" class="btn-modal-close" aria-label="Close sheet preview" title="Close" autofocus>
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="layup-wizard-toolbar mpr-preview-toolbar">
+        <div class="layup-toolbar-group">
+          <label class="layup-checkbox-label" id="wrap-preview-crop">
+            <input type="checkbox" id="check-preview-crop" checked>
+            <span class="mpr-legend-dot mpr-dot-crop" aria-hidden="true"></span>
+            <span>Pull Box</span>
+          </label>
+          <label class="layup-checkbox-label" id="wrap-preview-secondary">
+            <input type="checkbox" id="check-preview-secondary" checked>
+            <span class="mpr-legend-dot mpr-dot-secondary" aria-hidden="true"></span>
+            <span id="label-preview-secondary">Grooves &amp; Bevels</span>
+          </label>
+          <label class="layup-checkbox-label" id="wrap-preview-drills">
+            <input type="checkbox" id="check-preview-drills" checked>
+            <span class="mpr-legend-dot mpr-dot-drills" aria-hidden="true"></span>
+            <span>Drills</span>
+          </label>
+          <label class="layup-checkbox-label" id="wrap-preview-chop">
+            <input type="checkbox" id="check-preview-chop">
+            <span class="mpr-legend-dot mpr-dot-chop" aria-hidden="true"></span>
+            <span id="label-preview-chop">Chop Cuts</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="layup-canvas-wrapper">
+        <div id="mpr-preview-konva-container"></div>
+        <div id="mpr-preview-metrics" class="mpr-preview-metrics"></div>
+      </div>
+
+      <div class="layup-wizard-footer">
+        <div class="layup-footer-left">
+          <button id="btn-preview-open-layup" type="button" class="btn btn-secondary">
+            Open in Lay-Up Wizard
+          </button>
+        </div>
+        <div class="layup-footer-right">
+          <button id="btn-close-mpr-preview-footer" type="button" class="btn btn-primary btn-blueprint-confirm">
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Reusable Native Confirmation Dialog -->
+  <dialog id="confirm-dialog" class="native-confirm-dialog no-print" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message">
+    <form method="dialog" class="confirm-dialog-surface">
+      <div class="confirm-dialog-header">
+        <div id="confirm-dialog-icon" class="confirm-dialog-icon" aria-hidden="true"></div>
+        <div class="confirm-dialog-copy">
+          <h3 id="confirm-dialog-title">Confirm Action</h3>
+          <p id="confirm-dialog-message"></p>
+        </div>
+      </div>
+      <div class="confirm-dialog-actions">
+        <button type="submit" id="btn-confirm-cancel" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+        <button type="submit" id="btn-confirm-proceed" value="confirm" class="btn btn-danger">Confirm</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Success Modals / Toast Notifications -->
   <div id="toast-container" role="region" aria-label="Notifications" aria-live="polite" aria-atomic="true"></div>

@@ -27,4 +27,8 @@ _versioning/
 Project Resources/
 project resources/
 
+# Local CNC / Beam Saw Training Data
+vite-version/Training Data/
+vite-version/MPR Training Data/
+
 

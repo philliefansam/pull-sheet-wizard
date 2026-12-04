@@ -565,7 +565,8 @@ select {
   font-size: 14px;
   font-weight: 600;
   padding: 12px 16px;
-  transition: var(--transition-smooth);
+  outline: 2px solid transparent;
+  transition: background-color 0.16s ease, box-shadow 0.16s ease, color 0.16s ease, outline-color 0.14s ease;
   width: 100%;
   color-scheme: light;
 }
@@ -1096,6 +1097,7 @@ html.dark .badge-txt { background-color: rgba(251, 113, 133, 0.16); color: #fda4
 .btn-delete-material,
 .btn-edit-sheet-size,
 .btn-reset-sheet-size,
+.btn-preview-sheet,
 .btn-custom-layup {
   background: var(--bg-neu) !important;
   border: none !important;
@@ -1149,6 +1151,7 @@ html.dark .badge-txt { background-color: rgba(251, 113, 133, 0.16); color: #fda4
 
 .btn-edit-sheet-size,
 .btn-reset-sheet-size,
+.btn-preview-sheet,
 .btn-custom-layup {
   margin-left: 6px;
   font-size: 11px;
@@ -1161,10 +1164,12 @@ html.dark .badge-txt { background-color: rgba(251, 113, 133, 0.16); color: #fda4
   line-height: 1;
 }
 
+.btn-preview-sheet,
 .btn-custom-layup {
   color: var(--text-secondary) !important;
 }
 
+.btn-preview-sheet:hover,
 .btn-custom-layup:hover {
   opacity: 1;
   color: var(--neu-accent) !important;
@@ -1599,30 +1604,62 @@ html.dark .toast.toast-info {
 .ps-layup-dims {
   font-size: 16px;
   font-weight: 600;
-  width: 140px;
+  min-width: 140px;
+  width: auto;
+  flex-shrink: 0;
   text-align: right;
   white-space: nowrap;
 }
 
-/* CSS Media Print Override */
+/* CSS Media Print Override — Matches MTO Wizard: forces crisp white paper + black ink even when Dark Mode is active */
 @media print {
   @page {
     size: letter;
     margin: 0.4in;
   }
-  
-  html, body {
-    background: #fff !important;
-    color: #000 !important;
+
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+    -webkit-transition: none !important;
+    -webkit-animation: none !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  :root,
+  html,
+  html.dark,
+  [data-theme="dark"] {
+    color-scheme: light !important;
+    --bg-neu: #ffffff !important;
+    --surface-elevated: #ffffff !important;
+    --surface-canvas: #ffffff !important;
+    --text-primary: #000000 !important;
+    --text-secondary: #000000 !important;
+    --text-muted: #444444 !important;
+  }
+
+  html,
+  html.dark,
+  body,
+  html.dark body,
+  [data-theme="dark"] body {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
     margin: 0 !important;
     padding: 0 !important;
+    box-shadow: none !important;
   }
-  
-  .app-container, #toast-container, .export-actions, .wizard-actions {
+
+  .app-container, dialog, .modal-overlay, #toast-container, .export-actions, .wizard-actions {
     display: none !important;
   }
-  
-  .pull-sheet-report-container {
+
+  .pull-sheet-report-container,
+  html.dark .pull-sheet-report-container,
+  [data-theme="dark"] .pull-sheet-report-container {
     display: block !important;
     visibility: visible !important;
     position: absolute !important;
@@ -1630,13 +1667,11 @@ html.dark .toast.toast-info {
     top: 0 !important;
     width: 100% !important;
     padding: 0 !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
   }
-  
-  * {
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
-  }
-  
+
   .ps-section-title {
     color: #d32f2f !important;
   }
@@ -1645,6 +1680,113 @@ html.dark .toast.toast-info {
 /* ==========================================================================
    INTERACTIVE LAY-UP WIZARD MODAL (Ecosystem .neu-flat + Konva Stage)
    ========================================================================== */
+
+dialog.native-modal-dialog,
+dialog.native-confirm-dialog {
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  max-width: none;
+  max-height: none;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.native-modal-dialog::backdrop,
+dialog.native-confirm-dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog.native-modal-dialog[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: auto;
+  width: min(900px, calc(100vw - 32px));
+  max-height: 92vh;
+  animation: fadeIn 0.2s ease-out;
+}
+
+dialog.native-confirm-dialog[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: auto;
+  width: min(460px, calc(100vw - 32px));
+  max-height: 90vh;
+  animation: fadeIn 0.16s ease-out;
+}
+
+.confirm-dialog-surface {
+  width: 100%;
+  background: var(--bg-neu);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.45);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overflow: hidden;
+  animation: scaleUp 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.confirm-dialog-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 22px 24px 18px 24px;
+}
+
+.confirm-dialog-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.confirm-dialog-icon.variant-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
+.confirm-dialog-icon.variant-primary {
+  background: var(--neu-accent-soft);
+  color: var(--neu-accent);
+  border: 1px solid var(--neu-accent-glow);
+}
+
+.confirm-dialog-copy h3 {
+  font-family: var(--font-geometric);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0 0 6px 0;
+}
+
+.confirm-dialog-copy p {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 24px 20px 24px;
+  border-top: 1px solid var(--border-subtle);
+}
 
 .modal-overlay {
   position: fixed;
@@ -1848,7 +1990,8 @@ html.dark .toast.toast-info {
   overscroll-behavior: contain;
 }
 
-#layup-konva-container {
+#layup-konva-container,
+#mpr-preview-konva-container {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1859,6 +2002,59 @@ html.dark .toast.toast-info {
   background: var(--surface-elevated);
   box-shadow: 6px 6px 14px var(--shadow-dark), -6px -6px 14px var(--shadow-light);
   padding: 10px;
+}
+
+.mpr-preview-toolbar .layup-toolbar-group {
+  flex-wrap: wrap;
+}
+
+.layup-checkbox-label.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mpr-legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.mpr-dot-crop { background: #10b981; }
+.mpr-dot-secondary { background: #8b5cf6; }
+.mpr-dot-drills { background: #0ea5e9; }
+.mpr-dot-chop { background: #f59e0b; }
+
+.mpr-preview-metrics {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.mpr-trim-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: var(--bg-neu);
+  border: 1px solid var(--border-subtle);
+}
+
+.mpr-trim-pill.ok {
+  color: var(--success);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.mpr-trim-pill.warn {
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.45);
+  background: var(--danger-soft);
 }
 
 .layup-canvas-hint {
@@ -1986,7 +2182,8 @@ html.dark .toast.toast-info {
   box-shadow: inset 5px 5px 10px var(--shadow-dark), inset -5px -5px 10px var(--shadow-light);
   padding: 4px 14px;
   min-height: 44px;
-  transition: var(--transition-smooth);
+  outline: 2px solid transparent;
+  transition: background-color 0.16s ease, box-shadow 0.16s ease, outline-color 0.14s ease;
 }
 
 .folder-path-input-wrapper:focus-within {
@@ -2156,6 +2353,9 @@ html.dark .folder-path-badge.badge-holzher {
   .layup-fields,
   .toast,
   .modal-overlay,
+  dialog.native-modal-dialog,
+  dialog.native-confirm-dialog,
+  .confirm-dialog-surface,
   .layup-wizard-dialog,
   .path-input-row,
   .tab-content {
@@ -2184,6 +2384,7 @@ html.dark .folder-path-badge.badge-holzher {
   .toggle-group,
   .toast,
   .layup-wizard-dialog,
+  .confirm-dialog-surface,
   .btn,
   input,
   select {
